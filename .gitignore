@@ -1,0 +1,17 @@
+# Ambiente virtual
+.venv/
+
+# Arquivos das turmas
+redacao/*
+ensalados/*
+
+# Manter as pastas no Git
+!redacao/.gitkeep
+!ensalados/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Configurações do VS Code
+.vscode/
