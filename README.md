@@ -7,6 +7,10 @@ O programa percorre os PDFs de uma pasta, extrai a inscrição de cada candidato
 escreveu a redação (`COM REDACAO`) e quem entregou a folha em branco ou faltou
 (`EM BRANCO`).
 
+Ao final, compara a lista lida com a planilha de inscritos de `ensalados/` (a
+ordem oficial das folhas) e responde se a **quantidade** de inscrições e a
+**ordem** dos PDFs conferem com a planilha, posição por posição.
+
 As folhas são digitalizações: cada página é uma imagem, sem camada de texto. Por
 isso a inscrição é lida com OCR (tesseract, via `pytesseract`) e a situação da
 redação é medida diretamente nos pixels da folha (PyMuPDF + Pillow), descontando
@@ -18,6 +22,7 @@ o formulário impresso.
 - [Instalação](#instalação)
 - [Como executar](#como-executar)
 - [Saída](#saída)
+- [Conferência com a planilha](#conferência-com-a-planilha)
 - [Como o programa funciona](#como-o-programa-funciona)
 - [Avisos no stderr](#avisos-no-stderr)
 - [Ajuste fino dos limites](#ajuste-fino-dos-limites)
@@ -38,7 +43,8 @@ o formulário impresso.
 
 O programa não usa NumPy nem qualquer biblioteca de visão computacional: a
 análise das folhas é feita só com Pillow e `bytes`, para manter as dependências
-no mínimo.
+no mínimo. A planilha da conferência é lida com `zipfile` + `xml.etree` da
+biblioteca padrão, então `.xlsx`/`.xlsm` não acrescentam nenhuma dependência.
 
 ## Instalação
 
@@ -71,6 +77,12 @@ do sistema (sem as dependências) falha no `import pymupdf`. Use sempre
 
 # salva a situação de cada candidato em .csv
 .venv/bin/python main.py --saida-situacao situacao.csv
+
+# confere a ordem com a planilha da pasta "ensalados" e salva o resultado em .csv
+.venv/bin/python main.py --saida-conferencia conferencia.csv
+
+# usa outra planilha (por padrão, a da pasta "ensalados")
+.venv/bin/python main.py --planilha /caminho/planilha.xlsx
 ```
 
 Opções disponíveis (`main.py --help`):
@@ -78,8 +90,10 @@ Opções disponíveis (`main.py --help`):
 | Opção | Descrição |
 | --- | --- |
 | `pasta` (posicional) | pasta com os PDFs; padrão: `redacao/` ao lado do script |
+| `--planilha ARQUIVO` | planilha `.xlsx`/`.xlsm` com a ordem correta; padrão: a planilha de `ensalados/` |
 | `--saida ARQUIVO` | grava a lista de inscrições, na ordem de aparição, um código por linha |
 | `--saida-situacao ARQUIVO` | grava um CSV com `arquivo,inscricao,pagina,situacao` (uma linha por candidato) |
+| `--saida-conferencia ARQUIVO` | grava um CSV com a conferência, posição por posição (planilha, PDF, ordem, redação) |
 
 Os arquivos de saída têm as pastas intermediárias criadas automaticamente.
 
@@ -93,60 +107,145 @@ Os arquivos de saída têm as pastas intermediárias criadas automaticamente.
 ## Saída
 
 Tudo vai para a saída padrão (stdout); os avisos vão para o stderr. Formato
-atual, com dois PDFs de exemplo:
+atual, com o PDF e a planilha que estão no repositório:
 
 ```text
-
-COLEGIO TANCREDO NEVES - SALA 101 - GERAL.pdf
-
-CAN-459346-PUCGO
-CAN-459163-PUCGO
-CAN-459292-PUCGO
-...
 
 COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf
 
 CAN-459084-PUCGO
+CAN-459079-PUCGO
+CAN-458787-PUCGO
 ...
 
-Total: 27 inscricao(oes) em 2 arquivo(s).
+Total: 15 inscricao(oes) em 1 arquivo(s).
 
 Situacao das redacoes:
-
-COLEGIO TANCREDO NEVES - SALA 101 - GERAL.pdf
-COM REDACAO: 5 candidato(s)
-EM BRANCO: 7 candidato(s)
-  CAN-459346-PUCGO (pagina 1)
-  CAN-459292-PUCGO (pagina 3)
-  ...
 
 COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf
 COM REDACAO: 11 candidato(s)
 EM BRANCO: 4 candidato(s)
   CAN-459129-PUCGO (pagina 4)
-  ...
+  CAN-465594-PUCGO (pagina 8)
+  CAN-458711-PUCGO (pagina 10)
+  CAN-464764-PUCGO (pagina 11)
 
-Resumo: 16 candidato(s) com redacao, 11 em branco.
+Resumo: 11 candidato(s) com redacao, 4 em branco.
+
+Conferencia com a planilha:
+
+COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf  x  SALA 101 - SOCIAL.xlsx
+   #  PLANILHA          PDF               REDACAO
+   1  CAN-459084-PUCGO  CAN-459084-PUCGO  COM REDACAO
+   2  CAN-459079-PUCGO  CAN-459079-PUCGO  COM REDACAO
+   3  CAN-458787-PUCGO  CAN-458787-PUCGO  COM REDACAO
+   4  CAN-459129-PUCGO  CAN-459129-PUCGO  EM BRANCO
+...
+  15  CAN-459124-PUCGO  CAN-459124-PUCGO  COM REDACAO
+
+Quantidade: 15 na planilha, 15 no PDF - OK
+Ordem: igual a da planilha - OK
+EM BRANCO: 4 candidato(s) - CAN-459129-PUCGO, CAN-465594-PUCGO, CAN-458711-PUCGO, CAN-464764-PUCGO
+
+Conferencia: 1 arquivo(s) conferido(s), 1 com quantidade e ordem corretas, 0 com divergencia(s).
 ```
 
 A primeira listagem é a de inscrições, na ordem em que aparecem (páginas do PDF
 em ordem crescente e, dentro da página, de cima para baixo), sem repetições.
 A segunda traz, por PDF, os totais e a inscrição + página de cada folha em
-branco, que é a informação que normalmente exige conferência manual.
+branco, que é a informação que normalmente exige conferência manual. A terceira
+(lista de conferência) está descrita em [Conferência com a
+planilha](#conferência-com-a-planilha).
 
-O `--saida-situacao` gera o mesmo conteúdo em formato de planilha:
+O `--saida-situacao` gera a segunda listagem em formato de planilha:
 
 ```csv
 arquivo,inscricao,pagina,situacao
-COLEGIO TANCREDO NEVES - SALA 101 - GERAL.pdf,CAN-459346-PUCGO,1,EM BRANCO
-COLEGIO TANCREDO NEVES - SALA 101 - GERAL.pdf,CAN-459163-PUCGO,2,COM REDACAO
+COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf,CAN-459084-PUCGO,1,COM REDACAO
+COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf,CAN-459129-PUCGO,4,EM BRANCO
 ```
+
+E o `--saida-conferencia` gera a conferência com uma linha por posição:
+
+```csv
+arquivo,planilha,posicao,inscricao_planilha,inscricao_pdf,ordem,redacao
+COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf,SALA 101 - SOCIAL.xlsx,1,CAN-459084-PUCGO,CAN-459084-PUCGO,OK,COM REDACAO
+COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf,SALA 101 - SOCIAL.xlsx,4,CAN-459129-PUCGO,CAN-459129-PUCGO,OK,EM BRANCO
+```
+
+## Conferência com a planilha
+
+A pasta `ensalados/` guarda a planilha de inscritos da turma: é ela que define a
+**ordem correta** das folhas. O programa lê os PDFs e a planilha de forma
+independente e compara as duas listas posição por posição (1ª linha da planilha
+com a 1ª página, e assim por diante).
+
+### De onde vem a inscrição na planilha
+
+- A coluna é encontrada pelo **cabeçalho** `Número de Inscrição` (comparado sem
+  acentos e sem espaços, em qualquer aba do arquivo). Na planilha exportada pelo
+  sistema de inscrição essa coluna é a **E**; as abas com os dados ficam ocultas
+  e não têm nome fixo, por isso o cabeçalho é localizado pelo conteúdo.
+- Sem esse cabeçalho, a coluna **E** da aba com mais conteúdo é usada (com aviso
+  no stderr).
+- O valor pode vir completo (`CAN-459084-PUCGO`) ou só com o número (`459084`);
+  o programa normaliza para o formato `CAN-XXXXXX-PUCGO` antes de comparar.
+- Somente `.xlsx`/`.xlsm` são aceitos (o `.xls` antigo, binário, não é lido).
+
+### Como os arquivos são emparelhados
+
+O uso normal é **um PDF e uma planilha por lote**, sempre relacionados — nesse
+caso o par é direto. Se houver mais de um arquivo em qualquer lado, o nome da
+planilha precisa estar contido no nome do PDF (por exemplo `SALA 101 -
+SOCIAL.xlsx` com `COLEGIO ... - SALA 101 - SOCIAL.pdf`); PDF sem planilha
+correspondente é processado normalmente, mas sem conferência de ordem.
+
+### Como ler o relatório
+
+```text
+COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf  x  SALA 101 - SOCIAL.xlsx
+   #  PLANILHA          PDF               REDACAO
+   1  CAN-459079-PUCGO  CAN-459084-PUCGO  COM REDACAO  [FORA DE ORDEM]
+   2  CAN-459084-PUCGO  CAN-459079-PUCGO  COM REDACAO  [FORA DE ORDEM]
+...
+  15  -                 CAN-459124-PUCGO  COM REDACAO  [SOBRANDO NO PDF]
+
+Quantidade: 14 na planilha, 15 no PDF - DIVERGENTE
+  sobrando no PDF: CAN-459124-PUCGO
+Ordem: divergente nas posicoes 1, 2 - DIVERGENTE
+  posicao 1: planilha CAN-459079-PUCGO, PDF CAN-459084-PUCGO
+  posicao 2: planilha CAN-459084-PUCGO, PDF CAN-459079-PUCGO
+```
+
+- **As duas colunas de inscrição** são a lista da planilha (ordem correta) e a
+  lista lida do PDF, na mesma posição. `-` significa que aquele lado não tem
+  inscrição naquela posição.
+- **`REDACAO`** repete, candidato por candidato, o resultado da Etapa 2
+  (`COM REDACAO` / `EM BRANCO`).
+- **`[FORA DE ORDEM]`** marca a posição em que os dois arquivos discordam;
+  `[FALTANDO NO PDF]` e `[SOBRANDO NO PDF]` marcam as posições que só existem de
+  um lado.
+- **`Quantidade`** compara o número de inscrições dos dois arquivos (precisa ser
+  igual) e lista quem está faltando/sobrando.
+- **`Ordem`** diz se a sequência é idêntica à da planilha; quando não é, lista as
+  posições divergentes com os dois valores. Se só a quantidade diferir, avisa
+  que as posições comuns estão na ordem da planilha.
+- **`EM BRANCO`** repete os candidatos sem redação, para a folha de conferência
+  ficar completa em um só bloco.
+- A última linha resume o lote: quantos arquivos foram conferidos e quantos
+  ficaram com quantidade e ordem corretas.
+
+A conferência nunca descarta nem reordena a lista de inscrições lida do PDF: ela
+só compara. Se a planilha estiver ausente, ilegível ou sem inscrições, o
+relatório das etapas 1 e 2 continua sendo produzido normalmente e o programa
+avisa no stderr que a conferência foi ignorada.
 
 ## Como o programa funciona
 
-O processamento tem duas etapas independentes. A segunda nunca altera o
-resultado da primeira: a lista de inscrições continua sendo exatamente a mesma
-de antes de existir a análise de redação.
+O processamento tem três etapas independentes. A segunda nunca altera o
+resultado da primeira (a lista de inscrições continua sendo exatamente a mesma
+de antes de existir a análise de redação) e a terceira apenas compara o que as
+duas produziram com a planilha, sem alterar nenhuma delas.
 
 ### Etapa 1 — Identificação da inscrição (OCR)
 
@@ -211,6 +310,26 @@ candidato**, então o formulário precisa ser descontado.
    não apaga a redação. Folha com tinta mas sem inscrição identificada gera
    aviso, porque o candidato pode ficar de fora da lista.
 
+### Etapa 3 — Conferência com a planilha
+
+1. A planilha é aberta como um pacote OOXML (`zipfile`); as abas e o caminho de
+   cada parte vêm do `xl/workbook.xml` e dos relacionamentos dele, então abas
+   ocultas e nomes de partes fora do padrão (`sheet2.xml`) não atrapalham.
+2. As células são lidas nos três formatos do Excel: texto embutido
+   (`t="inlineStr"`, usado pelo exportador do sistema de inscrição), texto
+   compartilhado (`sharedStrings.xml`) e número.
+3. A coluna da inscrição é identificada pelo cabeçalho compactado
+   `NUMERODEINSCRICAO` (`Número de Inscrição`, sem acento nem espaço); os valores
+   são normalizados para `CAN-XXXXXX-PUCGO` e a lista sai na ordem das linhas,
+   que é a ordem correta das folhas.
+4. A comparação é posição a posição (`Conferencia.posicoes`) e gera dois
+   vereditos independentes: `quantidade_ok` (mesma quantidade nos dois arquivos)
+   e `ordem_ok` (nenhuma posição com inscrição diferente). `faltando` e
+   `sobrando` listam quem aparece só na planilha e só no PDF.
+5. O relatório junta as duas listas e a situação da redação de cada candidato
+   (Etapa 2); o CSV de `--saida-conferencia` repete o mesmo conteúdo, com uma
+   linha por posição.
+
 ## Avisos no stderr
 
 Os avisos não interrompem o lote: o programa continua e imprime `aviso: ...` no
@@ -223,6 +342,12 @@ stderr para que o operador confira a folha indicada.
 | `inscricao localizada fora do cabecalho` | a inscrição não está nos 30% superiores | conferir a folha (página fora do padrão) |
 | `pouca tinta na folha (x%)` | densidade perto de `LIMIAR_TINTA` (entre 0,5% e 2%) | conferir se a redação está em branco ou se é uma redação muito curta |
 | `redacao sem inscricao identificada` | a folha tem texto, mas nenhuma inscrição foi lida | conferir a folha; o candidato pode estar fora da lista |
+| `planilha ilegivel (...)` | o arquivo não abriu como `.xlsx`/`.xlsm` | conferir se é a planilha certa (o `.xls` antigo não é aceito) |
+| `N linha(s) sem inscricao reconhecida` | células da coluna não estão no formato `CAN-...` nem em 6 dígitos | conferir essas linhas na planilha |
+| `coluna "Numero de Inscricao" nao encontrada` | o cabeçalho foi renomeado ou removido | conferir a planilha; a coluna E é usada como alternativa |
+| `nenhuma inscricao na coluna ...` | a planilha não tem inscrições na coluna esperada | conferir se é a planilha certa |
+| `pasta das planilhas nao encontrada` / `nenhuma planilha .xlsx/.xlsm em ...` | não há planilha na pasta `ensalados/` | as etapas 1 e 2 seguem normalmente, sem conferência de ordem |
+| `nenhuma planilha corresponde ao nome deste arquivo` | lote com vários arquivos e nomes que não se correspondem | renomear os arquivos ou indicar a planilha com `--planilha` |
 | `erro: nao foi possivel ler ...` | PDF corrompido ou protegido | o arquivo é pulado, o restante do lote continua |
 
 ## Ajuste fino dos limites
@@ -239,6 +364,7 @@ usado:
 | `FRACAO_CORRIDA_PAUTA`, `CORRIDA_MINIMA_PIXELS` | `0.15`, `20` | se as pautas deixarem de ser detectadas (ou se trechos de escrita forem confundidos com pauta) |
 | `LIMIAR_TINTA` | `0.01` | se folhas em branco passarem a ser marcadas como escritas (ou o contrário) |
 | `MARGEM_TINTA_DUVIDOSA` | `2.0` | largura da faixa de valores que gera aviso de "pouca tinta" |
+| `CABECALHO_INSCRICAO` / `COLUNA_PADRAO_PLANILHA` | `NUMERODEINSCRICAO` / `E` | se a planilha mudar o nome do cabeçalho ou a coluna da inscrição |
 
 Para conferir a separação entre folhas em branco e escritas antes de mudar o
 limiar, dá para imprimir a densidade medida de cada página:
@@ -265,7 +391,8 @@ em `if __name__ == "__main__"`):
 import main
 
 # um dos PDFs de exemplo do projeto
-pdf = "redacao/COLEGIO TANCREDO NEVES - SALA 101 - GERAL.pdf"
+pdf = "redacao/COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf"
+planilha = "ensalados/SALA 101 - SOCIAL.xlsx"
 
 # lista de inscrições de um PDF (mesma saída da primeira listagem)
 inscricoes = main.extrair_inscricoes(pdf)
@@ -281,11 +408,23 @@ for situacao in main.analisar_folhas(pdf):
 documento = main.analisar_documento(pdf)
 print(documento.inscricoes)
 print([r.inscricao for r in documento.em_branco])
+
+# ordem oficial das inscrições, na ordem das linhas da planilha
+ordem = main.ler_inscricoes_planilha(planilha)
+
+# conferência de quantidade e ordem (lê o PDF e a planilha)
+conferencia = main.conferir_documento(pdf, planilha)
+print(conferencia.quantidade_ok, conferencia.ordem_ok, conferencia.ok)
+print(conferencia.fora_de_ordem, conferencia.faltando, conferencia.sobrando)
+
+# posição a posição: (posicao, inscricao da planilha, inscricao do PDF)
+for posicao, esperada, lida in conferencia.posicoes:
+    print(posicao, esperada, lida, conferencia.documento.redacao_de(esperada))
 ```
 
-As funções que emitem avisos (`extrair_inscricoes`, `analisar_folhas` e
-`analisar_documento`) aceitam `avisar=False` para suprimir a saída no stderr, o
-que é útil em scripts e testes.
+As funções que emitem avisos (`extrair_inscricoes`, `analisar_folhas`,
+`analisar_documento`, `ler_inscricoes_planilha` e `conferir_documento`) aceitam
+`avisar=False` para suprimir a saída no stderr, o que é útil em scripts e testes.
 
 ## Limitações conhecidas
 
@@ -301,23 +440,36 @@ que é útil em scripts e testes.
   tinta, mas nos lotes atuais elas ficam bem abaixo do limiar (~0,25%).
 - Um PDF é aberto duas vezes (uma para o OCR, outra para a análise de tinta);
   é simples e o custo é baixo (ver abaixo).
+- A conferência compara **apenas a sequência de inscrições** (quantidade e
+  ordem); os outros dados da planilha (nome, CPF, sala, oferta) não são usados.
+- A planilha precisa ter a inscrição em uma coluna com o cabeçalho `Número de
+  Inscrição` (ou na coluna E). Arquivos `.xls` antigos não são lidos.
+- A lista do PDF é deduplicada (folha extra do mesmo candidato conta uma vez),
+  então a conferência compara uma inscrição por candidato dos dois lados.
 
 ## Validação com as folhas atuais
 
-Medição feita com os dois PDFs de `redacao/` (27 páginas, 27 candidatos):
+Medição feita com o par `redacao/COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf`
+(15 páginas) + `ensalados/SALA 101 - SOCIAL.xlsx` (15 linhas):
 
-| PDF | Páginas | Candidatos | COM REDACAO | EM BRANCO |
-| --- | --- | --- | --- | --- |
-| `COLEGIO TANCREDO NEVES - SALA 101 - GERAL.pdf` | 12 | 12 | 5 | 7 |
-| `COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf` | 15 | 15 | 11 | 4 |
+| Item | Resultado |
+| --- | --- |
+| Páginas / candidatos | 15 / 15 |
+| `COM REDACAO` | 11 |
+| `EM BRANCO` | 4 (páginas 4, 8, 10 e 11) |
+| Quantidade (planilha x PDF) | 15 x 15 — OK |
+| Ordem (planilha x PDF) | igual à da planilha — OK |
+| CSV de conferência | 15 linhas, todas com `ordem = OK` |
 
-- Faixa medida: folhas em branco entre **0,23%** e **0,29%** de tinta; folhas
-  escritas entre **5,1%** e **14,0%**. O limiar de 1% fica no meio da faixa.
-- Nenhum aviso foi disparado nesses dois arquivos.
-- A listagem de inscrições é idêntica à gerada antes da análise de redação
-  existir (comparação por `diff`), ou seja, a Etapa 2 não interfere na Etapa 1.
-- Tempo de execução do lote completo: cerca de 9,4 s (CPU, sem GPU) para 27
-  páginas, incluindo OCR e a renderização adicional da análise.
+- Faixa medida: folhas em branco entre **0,23%** e **0,27%** de tinta; folhas
+  escritas entre **5,1%** e **13,0%**. O limiar de 1% fica no meio da faixa.
+- Nenhum aviso foi disparado nesse arquivo.
+- A listagem de inscrições é idêntica à gerada antes da Etapa 3 existir
+  (comparação por `diff`), ou seja, a conferência não interfere nas etapas 1 e 2.
+- Numa execução anterior, com os dois PDFs da turma (27 páginas), a faixa medida
+  foi de 0,23%–0,29% (em branco) e 5,1%–14,0% (escritas), com o mesmo limiar.
+- Tempo de execução: cerca de 5,4 s (CPU, sem GPU) para as 15 páginas, incluindo
+  OCR, a renderização adicional da análise e a leitura da planilha.
 
 ## Estrutura do projeto
 
@@ -326,13 +478,14 @@ ordenacom/
 ├── main.py            # programa completo: OCR, análise das folhas e CLI
 ├── requirements.txt   # pymupdf, pillow, pytesseract (e packaging)
 ├── README.md
-├── .gitignore         # ignora .venv/, os PDFs das turmas e artefatos do Python
+├── .gitignore         # ignora .venv/, os PDFs/planilhas das turmas e artefatos do Python
 ├── .venv/             # ambiente virtual (não versionado)
 ├── redacao/           # PDFs de entrada (padrão; conteúdo não versionado)
-└── ensalados/         # outra pasta de folhas (conteúdo não versionado)
+└── ensalados/         # planilhas de inscritos, entrada da conferência (não versionado)
 ```
 
-Os PDFs das turmas ficam fora do controle de versão (`.gitignore` cobre
-`redacao/*` e `ensalados/*`), então dados pessoais dos candidatos não entram no
-repositório. Qualquer pasta pode ser usada como entrada passando o caminho como
-argumento posicional.
+Os PDFs e as planilhas das turmas ficam fora do controle de versão (`.gitignore`
+cobre `redacao/*` e `ensalados/*`), então dados pessoais dos candidatos não
+entram no repositório. Qualquer pasta pode ser usada como entrada passando o
+caminho como argumento posicional; a pasta das planilhas é `ensalados/` por
+padrão e pode ser trocada com `--planilha`.

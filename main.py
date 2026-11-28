@@ -18,11 +18,19 @@ folha em branco). Para isso a tinta e medida nas areas de escrita da folha (a
 linha do titulo e as linhas pautadas do corpo), descontando o formulario
 impresso; a identificacao das inscricoes nao muda.
 
+Por fim, quando existe uma planilha com a lista oficial de inscritos na pasta
+"ensalados", o programa compara essa lista com a lida do PDF: a quantidade de
+inscricoes e a ordem das folhas devem ser exatamente as da planilha. O
+relatorio final mostra as duas listas lado a lado, a situacao da redacao de
+cada candidato e o veredito de quantidade e ordem.
+
 Uso:
     python main.py                  # le os PDFs da pasta "redacao"
     python main.py outra_pasta      # le os PDFs da pasta informada
     python main.py --saida lista.txt
     python main.py --saida-situacao situacao.csv
+    python main.py --saida-conferencia conferencia.csv
+    python main.py --planilha ensalados/planilha.xlsx
 """
 
 from __future__ import annotations
@@ -31,10 +39,13 @@ import argparse
 import csv
 import re
 import sys
+import unicodedata
+import zipfile
 from collections.abc import Iterable, Iterator
 from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
+from xml.etree import ElementTree
 
 import pymupdf
 import pytesseract
@@ -122,6 +133,24 @@ TINTA, PAPEL = b"\x00", b"\xff"
 SITUACAO_COM_REDACAO = "COM REDACAO"
 SITUACAO_EM_BRANCO = "EM BRANCO"
 
+# Conferencia com a planilha de inscritos. A planilha fica em "ensalados" (uma
+# por PDF, sempre relacionadas) e serve apenas para conferir quantidade e ordem;
+# a leitura dos PDFs nao depende dela. Aceita os formatos .xlsx/.xlsm (pacote
+# OOXML), lidos com zipfile + ElementTree da biblioteca padrao.
+PASTA_PLANILHA_PADRAO = Path(__file__).resolve().parent / "ensalados"
+EXTENSOES_PLANILHA = (".xlsx", ".xlsm")
+
+# Cabecalho da coluna com a inscricao do candidato, ja compactado e sem acento
+# ("Numero de Inscricao"). Quando ele nao e encontrado, a coluna E e usada.
+CABECALHO_INSCRICAO = "NUMERODEINSCRICAO"
+COLUNA_PADRAO_PLANILHA = "E"
+
+# Rotulos do veredito da conferencia de ordem, posicao por posicao.
+ORDEM_OK = "OK"
+ORDEM_FORA_DE_ORDEM = "FORA DE ORDEM"
+ORDEM_FALTANDO = "FALTANDO NO PDF"
+ORDEM_SOBRANDO = "SOBRANDO NO PDF"
+
 
 class Leitura(NamedTuple):
     """Uma inscricao encontrada em uma pagina do PDF."""
@@ -204,10 +233,95 @@ class Documento(NamedTuple):
     def em_branco(self) -> list[Redacao]:
         return [redacao for redacao in self.redacoes if not redacao.com_redacao]
 
+    def redacao_de(self, inscricao: str) -> Redacao | None:
+        """Situacao da redacao de um candidato, se ele aparece no PDF."""
+        return next(
+            (redacao for redacao in self.redacoes if redacao.inscricao == inscricao),
+            None,
+        )
+
+
+class Conferencia(NamedTuple):
+    """Conferencia das inscricoes do PDF contra a planilha oficial.
+
+    A planilha define a quantidade e a ordem corretas; o PDF e comparado linha a
+    linha (posicao 1 da planilha com a 1a pagina, e assim por diante).
+    """
+
+    planilha: Path
+    pdf: Path
+    inscricoes: list[str]
+    documento: Documento
+
+    @property
+    def posicoes(self) -> list[tuple[int, str | None, str | None]]:
+        """(posicao, inscricao da planilha, inscricao do PDF), uma por posicao.
+
+        Quando um dos dois lados tem menos inscricoes, a posicao excedente vem
+        com ``None`` no lado que faltou.
+        """
+        total = max(len(self.inscricoes), len(self.documento.inscricoes))
+        return [
+            (
+                posicao,
+                self.inscricoes[posicao - 1] if posicao <= len(self.inscricoes) else None,
+                self.documento.inscricoes[posicao - 1]
+                if posicao <= len(self.documento.inscricoes)
+                else None,
+            )
+            for posicao in range(1, total + 1)
+        ]
+
+    @property
+    def quantidade_ok(self) -> bool:
+        """A planilha e o PDF tem a mesma quantidade de inscricoes."""
+        return len(self.inscricoes) == len(self.documento.inscricoes)
+
+    @property
+    def fora_de_ordem(self) -> list[tuple[int, str, str]]:
+        """Posicoes em que os dois arquivos trazem inscricoes diferentes."""
+        return [
+            (posicao, esperada, lida)
+            for posicao, esperada, lida in self.posicoes
+            if esperada is not None and lida is not None and esperada != lida
+        ]
+
+    @property
+    def faltando(self) -> list[str]:
+        """Inscricoes da planilha que nao apareceram no PDF."""
+        lidas = set(self.documento.inscricoes)
+        return [inscricao for inscricao in self.inscricoes if inscricao not in lidas]
+
+    @property
+    def sobrando(self) -> list[str]:
+        """Inscricoes lidas no PDF que nao estao na planilha."""
+        esperadas = set(self.inscricoes)
+        return [
+            inscricao
+            for inscricao in self.documento.inscricoes
+            if inscricao not in esperadas
+        ]
+
+    @property
+    def ordem_ok(self) -> bool:
+        """As inscricoes do PDF seguem a ordem da planilha."""
+        return not self.fora_de_ordem
+
+    @property
+    def ok(self) -> bool:
+        """Quantidade e ordem conferem."""
+        return self.quantidade_ok and self.ordem_ok
+
 
 def _compactar(texto: str) -> str:
     """Remove espacos, pontuacao e acentos, mantendo apenas A-Z e 0-9."""
     return re.sub(r"[^0-9A-Z]", "", texto.upper())
+
+
+def _sem_acento(texto: str) -> str:
+    """Troca as letras acentuadas pelas equivalentes sem acento."""
+    decomposto = unicodedata.normalize("NFKD", texto)
+    return "".join(letra for letra in decomposto if not unicodedata.combining(letra))
 
 
 def _zoom_da_pagina(pagina: pymupdf.Page) -> float:
@@ -630,6 +744,299 @@ def analisar_documento(caminho_pdf: str | Path, avisar: bool = True) -> Document
     )
 
 
+_NS_PLANILHA = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_NS_RELACOES = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_REFERENCIA_CELULA = re.compile(r"(?P<coluna>[A-Z]+)(?P<linha>\d+)")
+
+
+def _coluna_indice(rotulo: str) -> int:
+    """Indice zero-based da coluna do Excel (A=0, B=1, ..., AA=26)."""
+    indice = 0
+    for letra in rotulo:
+        indice = indice * 26 + (ord(letra) - ord("A") + 1)
+    return indice - 1
+
+
+def _partes_das_abas(pacote: zipfile.ZipFile) -> list[tuple[str, str]]:
+    """(nome, parte XML) de cada aba, na ordem em que aparecem no arquivo.
+
+    A planilha exportada pelo sistema de inscricao guarda os dados na segunda
+    aba, entao a ordem e os caminhos vem do workbook (e nao do nome dos
+    arquivos internos do pacote).
+    """
+    try:
+        relacoes = ElementTree.fromstring(pacote.read("xl/_rels/workbook.xml.rels"))
+        livro = ElementTree.fromstring(pacote.read("xl/workbook.xml"))
+    except KeyError:
+        return []
+
+    caminhos: dict[str, str] = {}
+    for relacao in relacoes:
+        alvo = (relacao.get("Target") or "").lstrip("/")
+        if alvo and not alvo.startswith("xl/"):
+            alvo = f"xl/{alvo}"
+        caminhos[relacao.get("Id") or ""] = alvo
+
+    disponiveis = set(pacote.namelist())
+    abas: list[tuple[str, str]] = []
+    for aba in livro.iter(f"{_NS_PLANILHA}sheet"):
+        parte = caminhos.get(aba.get(f"{_NS_RELACOES}id") or "")
+        if parte and parte in disponiveis:
+            abas.append((aba.get("name") or "", parte))
+    return abas
+
+
+def _textos_compartilhados(pacote: zipfile.ZipFile) -> list[str]:
+    """Textos da tabela compartilhada (planilhas salvas pelo Excel usam)."""
+    try:
+        raiz = ElementTree.fromstring(pacote.read("xl/sharedStrings.xml"))
+    except KeyError:
+        return []
+    return [
+        "".join(no.text or "" for no in item.iter(f"{_NS_PLANILHA}t"))
+        for item in raiz.iter(f"{_NS_PLANILHA}si")
+    ]
+
+
+def _valor_da_celula(celula: ElementTree.Element, compartilhados: list[str]) -> str:
+    """Texto da celula: embutido, compartilhado, booleano ou numero."""
+    tipo = celula.get("t")
+    if tipo == "inlineStr":
+        return "".join(no.text or "" for no in celula.iter(f"{_NS_PLANILHA}t"))
+
+    valor = celula.find(f"{_NS_PLANILHA}v")
+    texto = valor.text if valor is not None and valor.text else ""
+    if tipo == "s":
+        try:
+            return compartilhados[int(texto)]
+        except (ValueError, IndexError):
+            return ""
+    if tipo == "b":
+        return "VERDADEIRO" if texto == "1" else "FALSO"
+    try:
+        numero = float(texto)
+    except ValueError:
+        return texto
+    # Celulas numericas inteiras (inscricao sem o prefixo) vem como "459084".
+    return str(int(numero)) if numero.is_integer() else texto
+
+
+def _linhas_da_aba(xml_aba: bytes, compartilhados: list[str]) -> list[dict[int, str]]:
+    """Celulas de cada linha da aba, indexadas pelo indice da coluna."""
+    linhas: list[dict[int, str]] = []
+    for linha in ElementTree.fromstring(xml_aba).iter(f"{_NS_PLANILHA}row"):
+        celulas: dict[int, str] = {}
+        for celula in linha.iter(f"{_NS_PLANILHA}c"):
+            referencia = _REFERENCIA_CELULA.match(celula.get("r") or "")
+            if referencia is None:
+                continue
+            coluna = _coluna_indice(referencia.group("coluna"))
+            celulas[coluna] = _valor_da_celula(celula, compartilhados)
+        linhas.append(celulas)
+    return linhas
+
+
+def _inscricao_da_celula(valor: str) -> str | None:
+    """Converte o valor de uma celula da planilha em CAN-XXXXXX-PUCGO."""
+    compacto = _compactar(valor)
+    achado = PADRAO_INSCRICAO.search(compacto)
+    if achado:
+        return f"CAN-{achado.group('numero').translate(EQUIVALENCIAS)}-PUCGO"
+    # Algumas exportacoes trazem apenas o numero, sem o prefixo.
+    if len(compacto) == 6 and compacto.isdigit():
+        return f"CAN-{compacto}-PUCGO"
+    return None
+
+
+def _localizar_cabecalho(linhas: list[dict[int, str]]) -> tuple[int, int] | None:
+    """(coluna, primeira linha de dados) do cabecalho "Numero de Inscricao"."""
+    for indice, linha in enumerate(linhas):
+        for coluna, valor in linha.items():
+            if _compactar(_sem_acento(valor)) == CABECALHO_INSCRICAO:
+                return coluna, indice + 1
+    return None
+
+
+def _inscricoes_das_linhas(
+    linhas: Iterable[dict[int, str]],
+    coluna: int,
+) -> tuple[list[str], int]:
+    """Inscricoes na ordem das linhas e quantas celulas nao foram reconhecidas."""
+    inscricoes: list[str] = []
+    ignoradas = 0
+    for linha in linhas:
+        bruto = (linha.get(coluna) or "").strip()
+        if not bruto:
+            continue
+        inscricao = _inscricao_da_celula(bruto)
+        if inscricao is None:
+            ignoradas += 1
+            continue
+        inscricoes.append(inscricao)
+    return inscricoes, ignoradas
+
+
+def ler_inscricoes_planilha(
+    caminho_planilha: str | Path,
+    avisar: bool = True,
+) -> list[str]:
+    """Inscricoes da planilha, na ordem das linhas (a ordem correta das folhas).
+
+    A coluna e encontrada pelo cabecalho "Numero de Inscricao" em qualquer aba;
+    sem esse cabecalho, a coluna E da aba com mais conteudo e usada. Planilha
+    ilegivel ou sem inscricoes devolve lista vazia (com aviso no stderr).
+    """
+    caminho = Path(caminho_planilha)
+    try:
+        with zipfile.ZipFile(caminho) as pacote:
+            compartilhados = _textos_compartilhados(pacote)
+            abas = [
+                (nome, _linhas_da_aba(pacote.read(parte), compartilhados))
+                for nome, parte in _partes_das_abas(pacote)
+            ]
+    except (OSError, KeyError, zipfile.BadZipFile, ElementTree.ParseError) as erro:
+        if avisar:
+            print(
+                f"aviso: {caminho.name}: planilha ilegivel ({erro}); "
+                "conferencia de ordem ignorada.",
+                file=sys.stderr,
+            )
+        return []
+
+    for nome_aba, linhas in abas:
+        cabecalho = _localizar_cabecalho(linhas)
+        if cabecalho is None:
+            continue
+        coluna, inicio = cabecalho
+        inscricoes, ignoradas = _inscricoes_das_linhas(linhas[inicio:], coluna)
+        if avisar and ignoradas:
+            print(
+                f"aviso: {caminho.name} (aba \"{nome_aba}\"): {ignoradas} linha(s) "
+                "sem inscricao reconhecida; confira a planilha.",
+                file=sys.stderr,
+            )
+        if avisar and not inscricoes:
+            print(
+                f"aviso: {caminho.name} (aba \"{nome_aba}\"): nenhuma inscricao na "
+                "coluna do cabecalho; conferencia de ordem ignorada.",
+                file=sys.stderr,
+            )
+        return inscricoes
+
+    if not abas:
+        if avisar:
+            print(
+                f"aviso: {caminho.name}: nenhuma aba legivel; "
+                "conferencia de ordem ignorada.",
+                file=sys.stderr,
+            )
+        return []
+
+    if avisar:
+        print(
+            f"aviso: {caminho.name}: coluna \"Numero de Inscricao\" nao encontrada; "
+            f"usando a coluna {COLUNA_PADRAO_PLANILHA}.",
+            file=sys.stderr,
+        )
+    _, linhas = max(abas, key=lambda aba: sum(1 for linha in aba[1] if linha))
+    inscricoes, _ = _inscricoes_das_linhas(
+        linhas, _coluna_indice(COLUNA_PADRAO_PLANILHA)
+    )
+    if avisar and not inscricoes:
+        print(
+            f"aviso: {caminho.name}: nenhuma inscricao na coluna "
+            f"{COLUNA_PADRAO_PLANILHA}; conferencia de ordem ignorada.",
+            file=sys.stderr,
+        )
+    return inscricoes
+
+
+def _palavras(nome: str) -> list[str]:
+    """Palavras do nome do arquivo, em maiusculas (usado no emparelhamento)."""
+    return re.findall(r"[A-Z0-9]+", _sem_acento(nome).upper())
+
+
+def localizar_planilhas(caminho: str | Path | None = None) -> list[Path]:
+    """Planilhas candidatas: a indicada ou as .xlsx/.xlsm da pasta padrao."""
+    if caminho is not None:
+        planilha = Path(caminho)
+        if planilha.is_file():
+            return [planilha]
+        print(f"erro: planilha nao encontrada: {planilha}", file=sys.stderr)
+        return []
+
+    if not PASTA_PLANILHA_PADRAO.is_dir():
+        print(
+            f"aviso: pasta das planilhas nao encontrada ({PASTA_PLANILHA_PADRAO}); "
+            "conferencia de ordem ignorada.",
+            file=sys.stderr,
+        )
+        return []
+
+    planilhas = sorted(
+        (
+            arquivo
+            for extensao in EXTENSOES_PLANILHA
+            for arquivo in PASTA_PLANILHA_PADRAO.glob(f"*{extensao}")
+            if arquivo.is_file()
+        ),
+        key=lambda arquivo: arquivo.name.lower(),
+    )
+    if not planilhas:
+        print(
+            f"aviso: nenhuma planilha .xlsx/.xlsm em {PASTA_PLANILHA_PADRAO}; "
+            "conferencia de ordem ignorada.",
+            file=sys.stderr,
+        )
+    return planilhas
+
+
+def _escolher_planilha(pdf: Path, planilhas: list[Path], total_pdfs: int) -> Path | None:
+    """Planilha correspondente ao PDF, pelo nome dos arquivos.
+
+    O uso normal e' um PDF e uma planilha por lote, sempre relacionados, e nesse
+    caso o par e' direto. Com mais de um arquivo, o nome da planilha precisa
+    estar contido no nome do PDF (por exemplo, "SALA 101 - SOCIAL.xlsx" com
+    "COLEGIO ... - SALA 101 - SOCIAL.pdf").
+    """
+    if not planilhas:
+        return None
+
+    palavras_pdf = set(_palavras(pdf.stem))
+    candidatas = [
+        planilha
+        for planilha in planilhas
+        if set(_palavras(planilha.stem)) <= palavras_pdf
+    ]
+    if candidatas:
+        return max(candidatas, key=lambda planilha: len(_palavras(planilha.stem)))
+    if len(planilhas) == 1 and total_pdfs == 1:
+        return planilhas[0]
+
+    print(
+        f"aviso: {pdf.name}: nenhuma planilha corresponde ao nome deste arquivo; "
+        "conferencia de ordem ignorada.",
+        file=sys.stderr,
+    )
+    return None
+
+
+def conferir_documento(
+    caminho_pdf: str | Path,
+    caminho_planilha: str | Path,
+    avisar: bool = True,
+) -> Conferencia:
+    """Le o PDF e a planilha e devolve a conferencia de quantidade e ordem."""
+    pdf = Path(caminho_pdf)
+    planilha = Path(caminho_planilha)
+    return Conferencia(
+        planilha=planilha,
+        pdf=pdf,
+        inscricoes=ler_inscricoes_planilha(planilha, avisar),
+        documento=analisar_documento(pdf, avisar),
+    )
+
+
 def _verificar_tesseract() -> bool:
     try:
         pytesseract.get_tesseract_version()
@@ -669,11 +1076,142 @@ def _salvar_situacoes(destino: Path, resultados: Iterable[tuple[Path, Documento]
                 escritor.writerow([pdf.name, redacao.inscricao, redacao.pagina, situacao])
 
 
+def _rotulo_redacao(redacao: Redacao | None) -> str:
+    """Situacao da redacao no relatorio ("-" quando o candidato nao esta no PDF)."""
+    if redacao is None:
+        return "-"
+    return SITUACAO_COM_REDACAO if redacao.com_redacao else SITUACAO_EM_BRANCO
+
+
+def _rotulo_ordem(esperada: str | None, lida: str | None) -> str:
+    """Veredito de uma posicao da conferencia."""
+    if lida is None:
+        return ORDEM_FALTANDO
+    if esperada is None:
+        return ORDEM_SOBRANDO
+    return ORDEM_OK if esperada == lida else ORDEM_FORA_DE_ORDEM
+
+
+def _conferir_lote(
+    resultados: list[tuple[Path, Documento]],
+    planilhas: list[Path],
+    total_pdfs: int,
+) -> list[Conferencia]:
+    """Conferencia de cada PDF lido contra a planilha correspondente."""
+    if not planilhas:
+        return []
+
+    inscricoes_por_planilha: dict[Path, list[str]] = {}
+    conferencias: list[Conferencia] = []
+    for pdf, documento in resultados:
+        planilha = _escolher_planilha(pdf, planilhas, total_pdfs)
+        if planilha is None:
+            continue
+        if planilha not in inscricoes_por_planilha:
+            inscricoes_por_planilha[planilha] = ler_inscricoes_planilha(planilha)
+        if not inscricoes_por_planilha[planilha]:
+            continue
+        conferencias.append(
+            Conferencia(planilha, pdf, inscricoes_por_planilha[planilha], documento)
+        )
+    return conferencias
+
+
+def _linhas_conferencia(conferencia: Conferencia) -> list[str]:
+    """Relatorio final: planilha x PDF, redacao e veredito de quantidade/ordem."""
+    posicoes = conferencia.posicoes
+    largura_planilha = max([len("PLANILHA"), *(len(a or "-") for _, a, _ in posicoes)])
+    largura_pdf = max([len("PDF"), *(len(b or "-") for _, _, b in posicoes)])
+
+    linhas = [
+        f"{'#':>4}  {'PLANILHA':<{largura_planilha}}  {'PDF':<{largura_pdf}}  REDACAO"
+    ]
+    for posicao, esperada, lida in posicoes:
+        redacao = conferencia.documento.redacao_de(esperada or lida or "")
+        marca = _rotulo_ordem(esperada, lida)
+        alerta = "" if marca == ORDEM_OK else f"  [{marca}]"
+        linhas.append(
+            f"{posicao:>4}  {(esperada or '-'):<{largura_planilha}}  "
+            f"{(lida or '-'):<{largura_pdf}}  {_rotulo_redacao(redacao)}{alerta}"
+        )
+
+    total_planilha = len(conferencia.inscricoes)
+    total_pdf = len(conferencia.documento.inscricoes)
+    linhas.append("")
+    linhas.append(
+        f"Quantidade: {total_planilha} na planilha, {total_pdf} no PDF - "
+        f"{'OK' if conferencia.quantidade_ok else 'DIVERGENTE'}"
+    )
+    linhas.extend(
+        f"  faltando no PDF: {inscricao}" for inscricao in conferencia.faltando
+    )
+    linhas.extend(
+        f"  sobrando no PDF: {inscricao}" for inscricao in conferencia.sobrando
+    )
+
+    if conferencia.fora_de_ordem:
+        divergentes = ", ".join(
+            str(posicao) for posicao, _, _ in conferencia.fora_de_ordem
+        )
+        linhas.append(f"Ordem: divergente nas posicoes {divergentes} - DIVERGENTE")
+        linhas.extend(
+            f"  posicao {posicao}: planilha {esperada}, PDF {lida}"
+            for posicao, esperada, lida in conferencia.fora_de_ordem
+        )
+    elif conferencia.quantidade_ok:
+        linhas.append("Ordem: igual a da planilha - OK")
+    else:
+        linhas.append(
+            "Ordem: posicoes comuns na ordem da planilha, mas as quantidades"
+            " sao diferentes - DIVERGENTE"
+        )
+
+    em_branco = conferencia.documento.em_branco
+    resumo = f"{SITUACAO_EM_BRANCO}: {len(em_branco)} candidato(s)"
+    if em_branco:
+        resumo += " - " + ", ".join(redacao.inscricao for redacao in em_branco)
+    linhas.append(resumo)
+    return linhas
+
+
+def _salvar_conferencias(destino: Path, conferencias: Iterable[Conferencia]) -> None:
+    """Grava a conferencia posicao a posicao em CSV."""
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    with destino.open("w", newline="", encoding="utf-8") as arquivo_csv:
+        escritor = csv.writer(arquivo_csv)
+        escritor.writerow(
+            [
+                "arquivo",
+                "planilha",
+                "posicao",
+                "inscricao_planilha",
+                "inscricao_pdf",
+                "ordem",
+                "redacao",
+            ]
+        )
+        for conferencia in conferencias:
+            for posicao, esperada, lida in conferencia.posicoes:
+                redacao = conferencia.documento.redacao_de(esperada or lida or "")
+                escritor.writerow(
+                    [
+                        conferencia.pdf.name,
+                        conferencia.planilha.name,
+                        posicao,
+                        esperada or "",
+                        lida or "",
+                        _rotulo_ordem(esperada, lida),
+                        _rotulo_redacao(redacao),
+                    ]
+                )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Extrai as inscricoes (CAN-XXXXXX-PUCGO) das folhas de redacao em PDF "
-            "e informa quais candidatos deixaram a redacao em branco."
+            "Extrai as inscricoes (CAN-XXXXXX-PUCGO) das folhas de redacao em PDF, "
+            "informa quais candidatos deixaram a redacao em branco e confere a "
+            "quantidade e a ordem das inscricoes com a planilha de inscritos."
         )
     )
     parser.add_argument(
@@ -681,6 +1219,14 @@ def main(argv: list[str] | None = None) -> int:
         nargs="?",
         default=str(PASTA_PADRAO),
         help="pasta com os PDFs (padrao: pasta 'redacao' ao lado deste script)",
+    )
+    parser.add_argument(
+        "--planilha",
+        type=Path,
+        help=(
+            "planilha .xlsx/.xlsm com a ordem correta das inscricoes "
+            "(padrao: a planilha da pasta 'ensalados')"
+        ),
     )
     parser.add_argument(
         "--saida",
@@ -691,6 +1237,11 @@ def main(argv: list[str] | None = None) -> int:
         "--saida-situacao",
         type=Path,
         help="arquivo .csv onde salvar a situacao da redacao de cada candidato",
+    )
+    parser.add_argument(
+        "--saida-conferencia",
+        type=Path,
+        help="arquivo .csv onde salvar a conferencia de quantidade e ordem",
     )
     args = parser.parse_args(argv)
 
@@ -710,6 +1261,8 @@ def main(argv: list[str] | None = None) -> int:
     if not arquivos_pdf:
         print(f"Nenhum arquivo PDF encontrado em {pasta}.", file=sys.stderr)
         return 1
+
+    planilhas = localizar_planilhas(args.planilha)
 
     todas: list[str] = []
     resultados: list[tuple[Path, Documento]] = []
@@ -734,6 +1287,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\nTotal: {len(todas)} inscricao(oes) em {len(arquivos_pdf)} arquivo(s).")
 
+    conferencias = _conferir_lote(resultados, planilhas, len(arquivos_pdf))
+
     if args.saida:
         args.saida.parent.mkdir(parents=True, exist_ok=True)
         args.saida.write_text("\n".join(todas) + "\n", encoding="utf-8")
@@ -753,9 +1308,33 @@ def main(argv: list[str] | None = None) -> int:
             f"{em_branco} em branco."
         )
 
+    if conferencias:
+        print("\nConferencia com a planilha:")
+        for conferencia in conferencias:
+            print(f"\n{conferencia.pdf.name}  x  {conferencia.planilha.name}")
+            for linha in _linhas_conferencia(conferencia):
+                print(linha)
+
+        corretas = sum(1 for conferencia in conferencias if conferencia.ok)
+        print(
+            f"\nConferencia: {len(conferencias)} arquivo(s) conferido(s), "
+            f"{corretas} com quantidade e ordem corretas, "
+            f"{len(conferencias) - corretas} com divergencia(s)."
+        )
+
     if args.saida_situacao:
         _salvar_situacoes(args.saida_situacao, resultados)
         print(f"Situacao salva em {args.saida_situacao}")
+
+    if args.saida_conferencia:
+        if conferencias:
+            _salvar_conferencias(args.saida_conferencia, conferencias)
+            print(f"Conferencia salva em {args.saida_conferencia}")
+        else:
+            print(
+                "aviso: conferencia nao gerada: nenhuma planilha foi lida.",
+                file=sys.stderr,
+            )
 
     return 0
 
