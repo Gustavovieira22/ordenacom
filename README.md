@@ -16,11 +16,17 @@ isso a inscrição é lida com OCR (tesseract, via `pytesseract`) e a situação
 redação é medida diretamente nos pixels da folha (PyMuPDF + Pillow), descontando
 o formulário impresso.
 
+O mesmo resultado pode ser visto numa **janela gráfica** (`interface.py`), que
+mostra a conferência na tela e, quando a ordem não confere, gera uma **cópia do
+PDF com as páginas na ordem da planilha** — só a ordem muda: as páginas são
+copiadas como estão, sem alterar o conteúdo nem a qualidade das folhas.
+
 ## Sumário
 
 - [Requisitos](#requisitos)
 - [Instalação](#instalação)
 - [Como executar](#como-executar)
+- [Interface gráfica](#interface-gráfica)
 - [Saída](#saída)
 - [Conferência com a planilha](#conferência-com-a-planilha)
 - [Como o programa funciona](#como-o-programa-funciona)
@@ -40,11 +46,14 @@ o formulário impresso.
 | pymupdf | 1.28.2 | renderiza as páginas e abre os PDFs |
 | pillow | 13.0.0 | processamento das imagens |
 | pytesseract | 0.3.13 | chamada do tesseract |
+| customtkinter | 6.0.0 | só para a interface gráfica (`interface.py`); usa o `tkinter` da biblioteca padrão |
 
 O programa não usa NumPy nem qualquer biblioteca de visão computacional: a
 análise das folhas é feita só com Pillow e `bytes`, para manter as dependências
 no mínimo. A planilha da conferência é lida com `zipfile` + `xml.etree` da
 biblioteca padrão, então `.xlsx`/`.xlsm` não acrescentam nenhuma dependência.
+O `main.py` (linha de comando) roda sem `customtkinter` e sem `tkinter`; quem
+usa só a janela gráfica precisa dos dois.
 
 ## Instalação
 
@@ -52,6 +61,10 @@ biblioteca padrão, então `.xlsx`/`.xlsm` não acrescentam nenhuma dependência
 # 1. binário do tesseract (com o modelo "eng")
 sudo dnf install tesseract        # Fedora
 sudo apt install tesseract-ocr    # Debian/Ubuntu
+
+# 1b. tkinter, necessário só para a interface gráfica
+sudo dnf install python3-tkinter  # Fedora
+sudo apt install python3-tk       # Debian/Ubuntu
 
 # 2. ambiente virtual do projeto
 cd ordenacom
@@ -83,19 +96,58 @@ do sistema (sem as dependências) falha no `import pymupdf`. Use sempre
 
 # usa outra planilha (por padrão, a da pasta "ensalados")
 .venv/bin/python main.py --planilha /caminho/planilha.xlsx
+
+# janela gráfica: conferência na tela e geração do PDF reordenado
+.venv/bin/python interface.py
 ```
 
 Opções disponíveis (`main.py --help`):
 
 | Opção | Descrição |
 | --- | --- |
-| `pasta` (posicional) | pasta com os PDFs; padrão: `redacao/` ao lado do script |
+| `pasta` (posicional) | pasta com os PDFs (ou um arquivo PDF); padrão: `redacao/` ao lado do script |
 | `--planilha ARQUIVO` | planilha `.xlsx`/`.xlsm` com a ordem correta; padrão: a planilha de `ensalados/` |
 | `--saida ARQUIVO` | grava a lista de inscrições, na ordem de aparição, um código por linha |
 | `--saida-situacao ARQUIVO` | grava um CSV com `arquivo,inscricao,pagina,situacao` (uma linha por candidato) |
 | `--saida-conferencia ARQUIVO` | grava um CSV com a conferência, posição por posição (planilha, PDF, ordem, redação) |
 
 Os arquivos de saída têm as pastas intermediárias criadas automaticamente.
+
+### Interface gráfica
+
+```bash
+.venv/bin/python interface.py
+```
+
+A janela abre já preenchida com a pasta `redacao/` (PDFs) e com a planilha de
+`ensalados/`; os botões **Pasta**, **PDF** e **Arquivo** trocam cada entrada sem
+precisar digitar o caminho (um PDF só também é aceito no campo dos PDFs).
+
+- **Analisar PDFs** roda a mesma conferência do CLI em segundo plano — a janela
+  continua respondendo, com barra de progresso e o andamento no rodapé. O
+  resultado aparece em quatro cartões (planilha, PDF, quantidade e ordem), na
+  tabela posição a posição e nas abas *Redações em branco* e *Avisos*; as
+  posições fora de ordem e as folhas em branco ficam destacadas.
+- Com mais de um PDF na entrada, o seletor **PDF a reordenar** troca o arquivo
+  exibido no resultado e na tabela.
+- **Gerar PDF reordenado** grava uma cópia do PDF com as páginas na ordem da
+  planilha, com o sufixo ` - reordenado` no nome. A pasta de destino é escolhida
+  no momento de gerar (o campo ao lado aceita um caminho digitado) e um arquivo
+  existente só é substituído depois de confirmado. Só a ordem muda: cada página
+  é copiada com `insert_pdf`, sem rasterizar nem recomprimir imagens, e os
+  metadados do arquivo original são mantidos. Antes de terminar, o programa
+  compara o desenho de cada página gerada com o da página original; se alguma
+  não bater, o arquivo gerado é apagado e o erro é mostrado.
+- Folhas sem inscrição reconhecida ou com inscrição fora da planilha não são
+  descartadas: vão para o fim do PDF reordenado, na ordem original, e aparecem
+  no diálogo final.
+- Sem planilha a análise continua: a tabela passa a listar as folhas na ordem do
+  PDF e a conferência de quantidade/ordem fica marcada como não feita. O botão
+  de reordenar só fica habilitado depois de uma análise com planilha e fica
+  desabilitado quando o PDF já está na ordem correta — nesse caso nada é gerado.
+  Depois de gerar, **Abrir pasta** abre o destino no gerenciador de arquivos.
+- O menu no canto superior direito alterna entre o tema do sistema, claro e
+  escuro.
 
 ### Códigos de saída
 
@@ -420,6 +472,22 @@ print(conferencia.fora_de_ordem, conferencia.faltando, conferencia.sobrando)
 # posição a posição: (posicao, inscricao da planilha, inscricao do PDF)
 for posicao, esperada, lida in conferencia.posicoes:
     print(posicao, esperada, lida, conferencia.documento.redacao_de(esperada))
+
+# PDFs de uma pasta (ou de um arquivo só), na ordem do nome
+caminhos = main.localizar_pdfs("redacao")
+
+# ordem das páginas que põe as inscrições na sequência da planilha; as leituras
+# já feitas evitam repetir o OCR
+paginas, sem_inscricao, fora_da_planilha = main.ordem_das_paginas(
+    pdf, ordem, documento.leituras
+)
+
+# cópia do PDF com as páginas nessa ordem (o original não é tocado); a cópia é
+# conferida página a página antes da função retornar
+reordenacao = main.gerar_pdf_reordenado(
+    pdf, "saida/folhas na ordem.pdf", ordem, documento.leituras
+)
+print(reordenacao.movidas, reordenacao.ja_estava_em_ordem)
 ```
 
 As funções que emitem avisos (`extrair_inscricoes`, `analisar_folhas`,
@@ -446,6 +514,11 @@ As funções que emitem avisos (`extrair_inscricoes`, `analisar_folhas`,
   Inscrição` (ou na coluna E). Arquivos `.xls` antigos não são lidos.
 - A lista do PDF é deduplicada (folha extra do mesmo candidato conta uma vez),
   então a conferência compara uma inscrição por candidato dos dois lados.
+- Na cópia reordenada, as folhas extras de um mesmo candidato ficam juntas, na
+  ordem original, e as páginas sem inscrição reconhecida (ou com inscrição fora
+  da planilha) vão para o fim do arquivo, sem serem descartadas. A conferência
+  da cópia compara as páginas renderizadas a 40 dpi: pega troca, perda ou dano de
+  página, mas não diferenças abaixo dessa resolução.
 
 ## Validação com as folhas atuais
 
@@ -475,8 +548,9 @@ Medição feita com o par `redacao/COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pd
 
 ```text
 ordenacom/
-├── main.py            # programa completo: OCR, análise das folhas e CLI
-├── requirements.txt   # pymupdf, pillow, pytesseract (e packaging)
+├── main.py            # OCR, análise das folhas, conferência, reordenação e CLI
+├── interface.py       # interface gráfica (CustomTkinter) sobre o main.py
+├── requirements.txt   # pymupdf, pillow, pytesseract, customtkinter (e packaging)
 ├── README.md
 ├── .gitignore         # ignora .venv/, os PDFs/planilhas das turmas e artefatos do Python
 ├── .venv/             # ambiente virtual (não versionado)

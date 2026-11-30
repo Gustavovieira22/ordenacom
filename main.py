@@ -24,6 +24,10 @@ inscricoes e a ordem das folhas devem ser exatamente as da planilha. O
 relatorio final mostra as duas listas lado a lado, a situacao da redacao de
 cada candidato e o veredito de quantidade e ordem.
 
+Com a planilha em maos tambem e' possivel gravar uma copia do PDF com as paginas
+na ordem correta ("gerar_pdf_reordenado"): as paginas sao copiadas como estao,
+sem rasterizar nem recomprimir as imagens, apenas na ordem da planilha.
+
 Uso:
     python main.py                  # le os PDFs da pasta "redacao"
     python main.py outra_pasta      # le os PDFs da pasta informada
@@ -31,12 +35,14 @@ Uso:
     python main.py --saida-situacao situacao.csv
     python main.py --saida-conferencia conferencia.csv
     python main.py --planilha ensalados/planilha.xlsx
+    python interface.py             # interface grafica (CustomTkinter)
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import re
 import sys
 import unicodedata
@@ -151,6 +157,13 @@ ORDEM_FORA_DE_ORDEM = "FORA DE ORDEM"
 ORDEM_FALTANDO = "FALTANDO NO PDF"
 ORDEM_SOBRANDO = "SOBRANDO NO PDF"
 
+# Copia com as paginas na ordem da planilha. Cada pagina e' copiada como esta'
+# (sem rasterizar nem recomprimir as imagens); a copia e' entao conferida
+# comparando o desenho de cada pagina com o original nessa resolucao baixa, que
+# ja' distingue paginas diferentes e mantem a conferencia rapida.
+DPI_CONFERENCIA = 40
+SUFIXO_REORDENADO = " - reordenado"
+
 
 class Leitura(NamedTuple):
     """Uma inscricao encontrada em uma pagina do PDF."""
@@ -220,10 +233,15 @@ class Redacao(NamedTuple):
 
 
 class Documento(NamedTuple):
-    """Resultado da leitura de um PDF: inscricoes e situacao das redacoes."""
+    """Resultado da leitura de um PDF: inscricoes e situacao das redacoes.
+
+    ``leituras`` guarda a leitura de cada pagina (com as repeticoes de folha
+    extra) e permite gerar a copia reordenada sem repetir o OCR.
+    """
 
     inscricoes: list[str]
     redacoes: list[Redacao]
+    leituras: tuple[Leitura, ...] = ()
 
     @property
     def com_redacao(self) -> list[Redacao]:
@@ -311,6 +329,41 @@ class Conferencia(NamedTuple):
     def ok(self) -> bool:
         """Quantidade e ordem conferem."""
         return self.quantidade_ok and self.ordem_ok
+
+
+class Reordenacao(NamedTuple):
+    """Copia do PDF com as paginas na ordem da planilha.
+
+    ``paginas`` guarda a pagina de origem (1-based) de cada posicao final. As
+    outras duas listas apontam as paginas que nao puderam ser posicionadas -
+    sem inscricao reconhecida ou com inscricao que nao esta na planilha - e que
+    por isso foram para o fim do arquivo, na ordem original.
+    """
+
+    origem: Path
+    destino: Path
+    paginas: list[int]
+    sem_inscricao: list[int]
+    fora_da_planilha: list[int]
+
+    @property
+    def total_paginas(self) -> int:
+        """Quantas paginas o arquivo tem (e quantas foram copiadas)."""
+        return len(self.paginas)
+
+    @property
+    def movidas(self) -> int:
+        """Quantas paginas mudaram de posicao na copia."""
+        return sum(
+            1
+            for posicao, pagina in enumerate(self.paginas, start=1)
+            if pagina != posicao
+        )
+
+    @property
+    def ja_estava_em_ordem(self) -> bool:
+        """A copia ficou igual ao original (nenhuma pagina mudou de lugar)."""
+        return self.movidas == 0
 
 
 def _compactar(texto: str) -> str:
@@ -741,6 +794,7 @@ def analisar_documento(caminho_pdf: str | Path, avisar: bool = True) -> Document
     return Documento(
         inscricoes=_inscricoes_unicas(leituras, caminho.name, avisar),
         redacoes=classificar_redacoes(leituras, situacoes, caminho.name),
+        leituras=tuple(leituras),
     )
 
 
@@ -956,6 +1010,19 @@ def _palavras(nome: str) -> list[str]:
     return re.findall(r"[A-Z0-9]+", _sem_acento(nome).upper())
 
 
+def localizar_pdfs(caminho: str | Path) -> list[Path]:
+    """PDFs de entrada: o proprio arquivo, quando e' um PDF, ou os da pasta."""
+    alvo = Path(caminho)
+    if alvo.is_file():
+        return [alvo] if alvo.suffix.lower() == ".pdf" else []
+    if not alvo.is_dir():
+        return []
+    return sorted(
+        (arquivo for arquivo in alvo.glob("*.pdf") if arquivo.is_file()),
+        key=lambda arquivo: arquivo.name.lower(),
+    )
+
+
 def localizar_planilhas(caminho: str | Path | None = None) -> list[Path]:
     """Planilhas candidatas: a indicada ou as .xlsx/.xlsm da pasta padrao."""
     if caminho is not None:
@@ -1037,7 +1104,148 @@ def conferir_documento(
     )
 
 
-def _verificar_tesseract() -> bool:
+def ordem_das_paginas(
+    caminho_pdf: str | Path,
+    inscricoes: Iterable[str],
+    leituras: Iterable[Leitura] | None = None,
+) -> tuple[list[int], list[int], list[int]]:
+    """Ordem das paginas que poe as inscricoes na sequencia da planilha.
+
+    Devolve ``(ordem, sem_inscricao, fora_da_planilha)``, com a pagina de origem
+    (1-based) de cada posicao final em ``ordem``. A ordenacao e' estavel: as
+    folhas do mesmo candidato (folha extra) ficam juntas, na ordem original, e
+    as paginas sem inscricao reconhecida - ou com inscricao que nao esta na
+    planilha - vao para o fim, tambem na ordem original. ``leituras`` evita
+    repetir o OCR quando as leituras ja' foram feitas.
+    """
+    caminho = Path(caminho_pdf)
+    if leituras is None:
+        leituras = extrair_leituras(caminho)
+
+    posicao_na_planilha = {
+        inscricao: posicao for posicao, inscricao in enumerate(inscricoes)
+    }
+    inscricoes_por_pagina: dict[int, set[str]] = {}
+    for leitura in leituras:
+        inscricoes_por_pagina.setdefault(leitura.pagina, set()).add(leitura.inscricao)
+
+    with pymupdf.open(caminho) as documento:
+        total = documento.page_count
+
+    chave: dict[int, tuple[float, int]] = {}
+    sem_inscricao: list[int] = []
+    fora_da_planilha: list[int] = []
+    for pagina in range(1, total + 1):
+        encontradas = inscricoes_por_pagina.get(pagina, set())
+        if not encontradas:
+            sem_inscricao.append(pagina)
+        conhecidas = [
+            posicao_na_planilha[inscricao]
+            for inscricao in encontradas
+            if inscricao in posicao_na_planilha
+        ]
+        if conhecidas:
+            chave[pagina] = (min(conhecidas), pagina)
+        else:
+            if encontradas:
+                fora_da_planilha.append(pagina)
+            chave[pagina] = (float("inf"), pagina)
+
+    ordem = sorted(range(1, total + 1), key=lambda pagina: chave[pagina])
+    return ordem, sem_inscricao, fora_da_planilha
+
+
+def _hash_pagina(pagina: pymupdf.Page) -> str:
+    """Impressao digital do desenho da pagina (usada para conferir a copia)."""
+    pixmap = pagina.get_pixmap(
+        dpi=DPI_CONFERENCIA, colorspace=pymupdf.csGRAY, alpha=False
+    )
+    return hashlib.sha256(pixmap.samples).hexdigest()
+
+
+def _conferir_copia(origem: Path, destino: Path, ordem: list[int]) -> str | None:
+    """Confere se cada pagina da copia reproduz a pagina original esperada.
+
+    A comparacao e' do desenho das paginas (pixmap em baixa resolucao), nao dos
+    bytes do arquivo: o PDF e' reescrito, mas o conteudo de cada pagina tem de
+    ser o mesmo. Devolve a descricao do primeiro problema encontrado, ou
+    ``None`` quando a copia esta' correta.
+    """
+    with pymupdf.open(origem) as entrada, pymupdf.open(destino) as copia:
+        if copia.page_count != len(ordem):
+            return f"o PDF gerado tem {copia.page_count} pagina(s), esperado {len(ordem)}"
+        for posicao, pagina in enumerate(ordem, start=1):
+            if _hash_pagina(entrada[pagina - 1]) != _hash_pagina(copia[posicao - 1]):
+                return (
+                    f"a pagina {posicao} da copia nao corresponde a pagina "
+                    f"{pagina} do original"
+                )
+    return None
+
+
+def gerar_pdf_reordenado(
+    caminho_pdf: str | Path,
+    destino_pdf: str | Path,
+    inscricoes: Iterable[str],
+    leituras: Iterable[Leitura] | None = None,
+    verificar: bool = True,
+    avisar: bool = True,
+) -> Reordenacao:
+    """Grava uma copia do PDF com as paginas na ordem das inscricoes dadas.
+
+    Apenas a ordem muda: cada pagina e' copiada como esta' (``insert_pdf``), sem
+    rasterizar, recomprimir imagens ou alterar o conteudo, e os metadados do
+    arquivo original sao mantidos. Com ``verificar``, a copia e' conferida
+    pagina a pagina antes de a funcao retornar; se algo nao bater, o arquivo
+    gerado e' apagado e o problema vira excecao.
+    """
+    origem = Path(caminho_pdf)
+    destino = Path(destino_pdf)
+    ordem, sem_inscricao, fora_da_planilha = ordem_das_paginas(
+        origem, inscricoes, leituras
+    )
+
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    with pymupdf.open(origem) as entrada:
+        saida = pymupdf.open()
+        try:
+            for pagina in ordem:
+                saida.insert_pdf(entrada, from_page=pagina - 1, to_page=pagina - 1)
+            saida.set_metadata(entrada.metadata or {})
+            xml = entrada.get_xml_metadata()
+            if xml:
+                saida.set_xml_metadata(xml)
+            saida.save(destino, garbage=0, deflate=False)
+        finally:
+            saida.close()
+
+    reordenacao = Reordenacao(origem, destino, ordem, sem_inscricao, fora_da_planilha)
+
+    if avisar:
+        for pagina in sem_inscricao:
+            print(
+                f"aviso: {origem.name}, pagina {pagina}: sem inscricao reconhecida; "
+                "mantida no fim do PDF.",
+                file=sys.stderr,
+            )
+        for pagina in fora_da_planilha:
+            print(
+                f"aviso: {origem.name}, pagina {pagina}: inscricao fora da planilha; "
+                "mantida no fim do PDF.",
+                file=sys.stderr,
+            )
+
+    if verificar:
+        problema = _conferir_copia(origem, destino, ordem)
+        if problema is not None:
+            destino.unlink(missing_ok=True)
+            raise RuntimeError(f"copia descartada: {problema}")
+
+    return reordenacao
+
+
+def verificar_tesseract() -> bool:
+    """Confere se o binario do tesseract esta' disponivel para o pytesseract."""
     try:
         pytesseract.get_tesseract_version()
     except pytesseract.TesseractNotFoundError:
@@ -1092,7 +1300,7 @@ def _rotulo_ordem(esperada: str | None, lida: str | None) -> str:
     return ORDEM_OK if esperada == lida else ORDEM_FORA_DE_ORDEM
 
 
-def _conferir_lote(
+def conferir_lote(
     resultados: list[tuple[Path, Documento]],
     planilhas: list[Path],
     total_pdfs: int,
@@ -1218,7 +1426,10 @@ def main(argv: list[str] | None = None) -> int:
         "pasta",
         nargs="?",
         default=str(PASTA_PADRAO),
-        help="pasta com os PDFs (padrao: pasta 'redacao' ao lado deste script)",
+        help=(
+            "pasta com os PDFs, ou um arquivo PDF "
+            "(padrao: pasta 'redacao' ao lado deste script)"
+        ),
     )
     parser.add_argument(
         "--planilha",
@@ -1245,21 +1456,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not _verificar_tesseract():
+    if not verificar_tesseract():
         return 1
 
     pasta = Path(args.pasta)
-    if not pasta.is_dir():
-        print(f"Pasta nao encontrada: {pasta}", file=sys.stderr)
-        return 1
-
-    arquivos_pdf = sorted(
-        (arquivo for arquivo in pasta.glob("*.pdf") if arquivo.is_file()),
-        key=lambda arquivo: arquivo.name.lower(),
-    )
-
+    arquivos_pdf = localizar_pdfs(pasta)
     if not arquivos_pdf:
-        print(f"Nenhum arquivo PDF encontrado em {pasta}.", file=sys.stderr)
+        if pasta.exists():
+            print(f"Nenhum arquivo PDF encontrado em {pasta}.", file=sys.stderr)
+        else:
+            print(f"Pasta nao encontrada: {pasta}", file=sys.stderr)
         return 1
 
     planilhas = localizar_planilhas(args.planilha)
@@ -1287,7 +1493,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\nTotal: {len(todas)} inscricao(oes) em {len(arquivos_pdf)} arquivo(s).")
 
-    conferencias = _conferir_lote(resultados, planilhas, len(arquivos_pdf))
+    conferencias = conferir_lote(resultados, planilhas, len(arquivos_pdf))
 
     if args.saida:
         args.saida.parent.mkdir(parents=True, exist_ok=True)
