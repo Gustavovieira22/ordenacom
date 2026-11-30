@@ -636,7 +636,7 @@ ordenacom/
 ├── .venv/             # ambiente virtual (não versionado)
 ├── redacao/           # PDFs de entrada (padrão; conteúdo não versionado)
 ├── ensalados/         # planilhas de inscritos, entrada da conferência (não versionado)
-└── resultado/         # planilhas de resultado em Excel, criadas a cada execução
+└── resultado/         # criada na inicialização; uma planilha por PDF analisado
 ```
 
 Os PDFs e as planilhas das turmas ficam fora do controle de versão (`.gitignore`
@@ -645,3 +645,10 @@ candidatos não entram no repositório. Qualquer pasta pode ser usada como entra
 passando o caminho como argumento posicional; a pasta das planilhas é
 `ensalados/` por padrão e pode ser trocada com `--planilha`; a pasta dos
 resultados é `resultado/` por padrão e pode ser trocada com `--resultado`.
+
+Na inicialização, tanto o `main.py` quanto a janela (`interface.py`) conferem as
+três pastas de trabalho — `redacao/`, `ensalados/` e `resultado/` — e **criam as
+que faltarem**, ao lado do script. Numa instalação nova basta colocar os PDFs e a
+planilha dentro delas (ou apontar outros caminhos no CLI/na janela). Se alguma
+pasta não puder ser criada (por exemplo, sem permissão de escrita), sai um aviso
+no stderr e o programa continua.

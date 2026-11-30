@@ -100,6 +100,9 @@ class Aplicativo(ctk.CTk):
         self._arquivo_gerado: Path | None = None
         self._resultados: list[Path] = []
         self._pasta_pdfs = nucleo.PASTA_PADRAO
+        # Pastas de trabalho (redacao/ensalados/resultado): criadas na abertura,
+        # antes de montar os campos (o padrao da planilha depende de ensalados/).
+        self._pastas_criadas = nucleo.criar_pastas_padrao()
 
         self._configurar_fontes()
         self._montar()
@@ -314,6 +317,16 @@ class Aplicativo(ctk.CTk):
             text_color=("gray10", "gray90"), command=comando,
         )
 
+    def _status_inicial(self) -> str:
+        """Rodape na abertura, mencionando as pastas criadas quando houver."""
+        if not self._pastas_criadas:
+            return "Escolha os PDFs (e a planilha) e clique em Analisar PDFs."
+        nomes = ", ".join(pasta.name for pasta in self._pastas_criadas)
+        return (
+            f"Pasta(s) criada(s) ao lado do programa: {nomes}. "
+            "Coloque os arquivos nelas e escolha-os nos campos."
+        )
+
     def _montar_rodape(self, painel: ctk.CTkFrame) -> None:
         rodape = ctk.CTkFrame(painel, fg_color="transparent")
         rodape.grid(row=2, column=0, sticky="sew", pady=(12, 0))
@@ -325,7 +338,7 @@ class Aplicativo(ctk.CTk):
 
         self.status = ctk.CTkLabel(
             rodape,
-            text="Escolha os PDFs (e a planilha) e clique em Analisar PDFs.",
+            text=self._status_inicial(),
             font=self.fonte_pequena, text_color=COR_SUAVE,
             anchor="w", justify="left", wraplength=LARGURA_ENTRADA - 40,
         )
@@ -1141,7 +1154,11 @@ class Aplicativo(ctk.CTk):
     def _abrir_resultados(self) -> None:
         """Abre a pasta das planilhas de resultado, gerando-a se faltar."""
         pasta = nucleo.PASTA_RESULTADO_PADRAO
-        if not self._resultados and not pasta.is_dir():
+        # A pasta e' criada na abertura do programa: a dica vale quando ainda nao
+        # ha' nenhuma planilha de resultado nela (nem desta analise, nem antiga).
+        if not self._resultados and not any(
+            pasta.glob(f"*{nucleo.EXTENSAO_RESULTADO}")
+        ):
             messagebox.showinfo(
                 "Nenhum resultado ainda",
                 "As planilhas de resultado são geradas junto com a análise.\n"

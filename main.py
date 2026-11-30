@@ -1374,6 +1374,39 @@ def verificar_tesseract() -> bool:
     return True
 
 
+def criar_pastas_padrao(pastas: Iterable[Path] | None = None) -> list[Path]:
+    """Garante as pastas de trabalho do programa, criando as que faltarem.
+
+    Na inicializacao (CLI e janela) sao verificadas ``redacao`` (PDFs),
+    ``ensalados`` (planilhas) e ``resultado`` (planilhas geradas): a pasta ausente
+    e' criada, para o usuario so' ter o trabalho de colocar os arquivos dentro.
+    Quando a pasta nao pode ser criada (por exemplo, sem permissao de escrita no
+    diretorio do script), o aviso vai para o stderr e o programa continua — os
+    caminhos ainda podem ser apontados na linha de comando ou na janela.
+
+    Devolve as pastas que foram criadas nesta chamada.
+    """
+    alvos = (
+        list(pastas)
+        if pastas is not None
+        else [PASTA_PADRAO, PASTA_PLANILHA_PADRAO, PASTA_RESULTADO_PADRAO]
+    )
+    criadas: list[Path] = []
+    for pasta in alvos:
+        if pasta.is_dir():
+            continue
+        try:
+            pasta.mkdir(parents=True, exist_ok=True)
+        except OSError as erro:
+            print(
+                f"aviso: nao foi possivel criar a pasta {pasta}: {erro}",
+                file=sys.stderr,
+            )
+            continue
+        criadas.append(pasta)
+    return criadas
+
+
 def _linhas_situacao(documento: Documento) -> list[str]:
     """Linhas da segunda listagem: totais e quem deixou a folha em branco."""
     em_branco = documento.em_branco
@@ -1882,6 +1915,10 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+
+    # Pastas de trabalho (redacao/ensalados/resultado): criadas na inicializacao
+    # quando faltarem, para o usuario so' precisar colocar os arquivos dentro.
+    criar_pastas_padrao()
 
     if not verificar_tesseract():
         return 1
