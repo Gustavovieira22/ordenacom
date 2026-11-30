@@ -12,10 +12,14 @@ A tela reaproveita o leitor do ``main.py`` e cobre o fluxo inteiro:
 * a cada analise, cada PDF ganha uma planilha de resultado em Excel na pasta
   ``resultado`` (abas *Resumo*, *Conferência*/*Folhas* e *Redações em branco*),
   a mesma que o ``main.py`` grava na linha de comando;
-* quando as folhas estao fora de ordem, o usuario escolhe a pasta de destino e
-  gera uma copia do PDF com as paginas na ordem da planilha. So' a ordem muda:
-  as paginas sao copiadas como estao, sem perda de qualidade e sem alterar os
-  dados.
+* quando as folhas estao fora de ordem, o usuario gera uma copia do PDF com as
+  paginas na ordem da planilha e escolhe, na hora, onde salvar a copia. So' a
+  ordem muda: as paginas sao copiadas como estao, sem perda de qualidade e sem
+  alterar os dados;
+* cada posicao da conferencia tem um botao que copia a inscricao com um clique,
+  e as redacoes em branco aparecem destacadas nas listas;
+* o rodape mostra os arquivos escolhidos no momento (PDF e planilha) e, durante
+  a leitura, o andamento com uma animacao simples.
 
 As mensagens que o ``main.py`` escreve no stderr sao capturadas e mostradas na
 aba "Avisos".
@@ -65,6 +69,12 @@ COR_BOTAO = ("#e6eaf0", "#2f3641")
 COR_BOTAO_ATIVO = ("#d3d9e3", "#3c4553")
 
 FUNDO_TEXTO = ("#f6f8fa", "#151515")
+COR_LINHA_ALERTA = ("#fdf0cd", "#3b3421")
+
+# Animacao do rodape enquanto a leitura roda: um "giro" simples no inicio da
+# mensagem, trocado a cada INTERVALO_ANIMACAO_MS.
+INTERVALO_ANIMACAO_MS = 130
+QUADROS_ANIMACAO = ("|", "/", "-", "\\")
 
 
 class ErroDeEntrada(Exception):
@@ -76,6 +86,19 @@ class Cartao(NamedTuple):
 
     valor: ctk.CTkLabel
     detalhe: ctk.CTkLabel
+
+
+class Linha(NamedTuple):
+    """Linha da tabela de posicoes.
+
+    ``celulas`` sao os textos de cada coluna (com a cor, quando houver);
+    ``copia`` e' a inscricao do botao de copiar (``None`` esconde o botao) e
+    ``alerta`` destaca a linha inteira (redacao em branco).
+    """
+
+    celulas: list[tuple[str, Cor | None]]
+    copia: str | None = None
+    alerta: bool = False
 
 
 class Aplicativo(ctk.CTk):
@@ -98,8 +121,14 @@ class Aplicativo(ctk.CTk):
         self._avisos = ""
         self._pdf_atual: Path | None = None
         self._arquivo_gerado: Path | None = None
+        self._pasta_destino: Path | None = None
         self._resultados: list[Path] = []
         self._pasta_pdfs = nucleo.PASTA_PADRAO
+        # Rodape: ultima mensagem escrita, quadro atual da animacao e o id do
+        # ``after`` que a mantem girando durante a leitura.
+        self._mensagem_status = ""
+        self._quadro_animacao = 0
+        self._animacao: str | None = None
         # Pastas de trabalho (redacao/ensalados/resultado): criadas na abertura,
         # antes de montar os campos (o padrao da planilha depende de ensalados/).
         self._pastas_criadas = nucleo.criar_pastas_padrao()
@@ -184,6 +213,10 @@ class Aplicativo(ctk.CTk):
         # (separados por ";") e a planilha. Nada e' varrido em tempo de analise.
         self.var_pdfs = ctk.StringVar(value="")
         self.var_planilha = ctk.StringVar(value=self._planilha_padrao())
+        # Cada mudanca nos campos atualiza o rodape, que sempre mostra os
+        # arquivos escolhidos no momento.
+        self.var_pdfs.trace_add("write", self._ao_mudar_arquivos)
+        self.var_planilha.trace_add("write", self._ao_mudar_arquivos)
 
         ctk.CTkLabel(
             card, text="PDFs das redações (arquivos escolhidos; use ; entre eles)",
@@ -216,7 +249,7 @@ class Aplicativo(ctk.CTk):
         ).grid(row=4, column=2, padx=(0, 16), pady=(4, 10))
 
         self.botao_analisar = ctk.CTkButton(
-            card, text="Analisar PDFs", height=38, font=self.fonte_botao,
+            card, text="Analisar PDF", height=38, font=self.fonte_botao,
             command=self._analisar,
         )
         self.botao_analisar.grid(
@@ -265,22 +298,8 @@ class Aplicativo(ctk.CTk):
             row=3, column=0, columnspan=3, sticky="ew", padx=16, pady=(4, 10)
         )
 
-        ctk.CTkLabel(
-            card, text="Pasta de destino do novo PDF",
-            font=self.fonte_pequena, anchor="w",
-        ).grid(row=4, column=0, columnspan=3, sticky="w", padx=16)
-
-        self.var_destino = ctk.StringVar(value="")
-        ctk.CTkEntry(
-            card, textvariable=self.var_destino, font=self.fonte_pequena,
-            placeholder_text="escolhida ao gerar o PDF",
-        ).grid(row=5, column=0, columnspan=2, sticky="ew", padx=(16, 6), pady=(4, 10))
-        self._botao_secundario(
-            card, "Pasta", 62, self._escolher_pasta_destino,
-        ).grid(row=5, column=2, padx=(0, 16), pady=(4, 10))
-
         botoes = ctk.CTkFrame(card, fg_color="transparent")
-        botoes.grid(row=6, column=0, columnspan=3, sticky="ew", padx=16, pady=(0, 8))
+        botoes.grid(row=4, column=0, columnspan=3, sticky="ew", padx=16, pady=(0, 8))
         botoes.grid_columnconfigure(0, weight=1)
 
         self.botao_reordenar = ctk.CTkButton(
@@ -301,7 +320,7 @@ class Aplicativo(ctk.CTk):
             anchor="w", justify="left", wraplength=LARGURA_ENTRADA - 70,
         )
         self.dica_reordenar.grid(
-            row=7, column=0, columnspan=3, sticky="w", padx=16, pady=(0, 14)
+            row=5, column=0, columnspan=3, sticky="w", padx=16, pady=(0, 14)
         )
 
     def _botao_secundario(
@@ -320,7 +339,7 @@ class Aplicativo(ctk.CTk):
     def _status_inicial(self) -> str:
         """Rodape na abertura, mencionando as pastas criadas quando houver."""
         if not self._pastas_criadas:
-            return "Escolha os PDFs (e a planilha) e clique em Analisar PDFs."
+            return "Escolha os PDFs (e a planilha) e clique em Analisar PDF."
         nomes = ", ".join(pasta.name for pasta in self._pastas_criadas)
         return (
             f"Pasta(s) criada(s) ao lado do programa: {nomes}. "
@@ -331,18 +350,18 @@ class Aplicativo(ctk.CTk):
         rodape = ctk.CTkFrame(painel, fg_color="transparent")
         rodape.grid(row=2, column=0, sticky="sew", pady=(12, 0))
         rodape.grid_columnconfigure(0, weight=1)
+        rodape.grid_rowconfigure(1, weight=1)
 
         self.progresso = ctk.CTkProgressBar(rodape, mode="indeterminate", height=6)
         self.progresso.grid(row=0, column=0, sticky="ew")
         self.progresso.set(0)
 
-        self.status = ctk.CTkLabel(
-            rodape,
-            text=self._status_inicial(),
-            font=self.fonte_pequena, text_color=COR_SUAVE,
-            anchor="w", justify="left", wraplength=LARGURA_ENTRADA - 40,
-        )
-        self.status.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        # Rodape em forma de "console": mostra os arquivos escolhidos no momento
+        # e, durante a leitura, a mensagem de andamento com a animacao. A caixa
+        # cresce com a janela (e encolhe no tamanho minimo, rolando o texto).
+        self.status = self._caixa_texto(rodape, altura=88, linha=1)
+        self.status.grid_configure(pady=(8, 0))
+        self._definir_status(self._status_inicial())
 
     def _montar_resultado(self) -> None:
         painel = ctk.CTkFrame(self, fg_color="transparent")
@@ -420,12 +439,17 @@ class Aplicativo(ctk.CTk):
 
         return Cartao(valor, detalhe)
 
-    def _caixa_texto(self, pai: ctk.CTkBaseClass) -> ctk.CTkTextbox:
+    def _caixa_texto(
+        self,
+        pai: ctk.CTkBaseClass,
+        altura: int = 100,
+        linha: int = 0,
+    ) -> ctk.CTkTextbox:
         caixa = ctk.CTkTextbox(
-            pai, font=self.fonte_pequena, wrap="word", height=100,
+            pai, font=self.fonte_pequena, wrap="word", height=altura,
             fg_color=FUNDO_TEXTO, border_width=0,
         )
-        caixa.grid(row=0, column=0, sticky="nsew")
+        caixa.grid(row=linha, column=0, sticky="nsew")
         caixa.configure(state="disabled")
         return caixa
 
@@ -439,7 +463,64 @@ class Aplicativo(ctk.CTk):
         caixa.configure(state="disabled")
 
     def _definir_status(self, texto: str) -> None:
-        self.status.configure(text=texto)
+        """Mensagem do rodape; os arquivos escolhidos continuam logo abaixo."""
+        self._mensagem_status = texto
+        self._renderizar_status()
+
+    def _renderizar_status(self) -> None:
+        """Desenha o rodape: mensagem (girando, se ocupado) + arquivos atuais."""
+        if self._ocupado:
+            quadro = QUADROS_ANIMACAO[self._quadro_animacao]
+            mensagem = f"{quadro} {self._mensagem_status}"
+        else:
+            mensagem = self._mensagem_status
+        self._escrever(
+            self.status,
+            "\n".join(filter(None, [mensagem, self._texto_arquivos()])),
+        )
+
+    def _ao_mudar_arquivos(self, *_args: object) -> None:
+        """Os campos de PDF/planilha mudaram: atualiza os nomes no rodape."""
+        self._renderizar_status()
+
+    def _texto_arquivos(self) -> str:
+        """Nomes dos arquivos escolhidos agora: o(s) PDF(s) e a planilha."""
+        pdfs = [Path(item).name for item in self._separar_caminhos(self.var_pdfs.get())]
+        planilhas = [
+            Path(item).name for item in self._separar_caminhos(self.var_planilha.get())
+        ]
+        if not pdfs:
+            linha_pdf = "PDF: nenhum escolhido (clique em PDF)"
+        elif len(pdfs) == 1:
+            linha_pdf = f"PDF: {pdfs[0]}"
+        else:
+            lista = "; ".join(pdfs[:3])
+            if len(pdfs) > 3:
+                lista += f"; (+{len(pdfs) - 3})"
+            linha_pdf = f"PDFs ({len(pdfs)}): {lista}"
+        linha_planilha = (
+            f"Excel: {planilhas[0]}" if planilhas else "Excel: não informado"
+        )
+        return f"{linha_pdf}\n{linha_planilha}"
+
+    def _iniciar_animacao(self) -> None:
+        if self._animacao is None:
+            self._animacao = self.after(INTERVALO_ANIMACAO_MS, self._animar_status)
+
+    def _parar_animacao(self) -> None:
+        if self._animacao is not None:
+            self.after_cancel(self._animacao)
+            self._animacao = None
+
+    def _animar_status(self) -> None:
+        """Troca o quadro do rodape a cada intervalo enquanto estiver ocupado."""
+        self._animacao = None
+        if not self._ocupado:
+            self._renderizar_status()
+            return
+        self._quadro_animacao = (self._quadro_animacao + 1) % len(QUADROS_ANIMACAO)
+        self._renderizar_status()
+        self._iniciar_animacao()
 
     def _definir_cartao(
         self, cartao: Cartao, valor: str, detalhe: str, cor: Cor | None = None
@@ -451,10 +532,16 @@ class Aplicativo(ctk.CTk):
         self._ocupado = ocupado
         self.botao_analisar.configure(state="disabled" if ocupado else "normal")
         if ocupado:
+            self._quadro_animacao = 0
             self.progresso.start()
+            # Desenha ja' com o primeiro quadro: a animacao so' troca depois.
+            self._renderizar_status()
+            self._iniciar_animacao()
         else:
             self.progresso.stop()
             self.progresso.set(0)
+            self._parar_animacao()
+            self._renderizar_status()
         self._atualizar_reordenacao()
 
     def _atualizar_reordenacao(self) -> None:
@@ -475,8 +562,8 @@ class Aplicativo(ctk.CTk):
             dica = "O PDF já está na ordem da planilha: não há páginas para reordenar."
         else:
             dica = (
-                "O PDF está fora da ordem da planilha. Escolha a pasta de destino "
-                "e clique em Gerar PDF reordenado."
+                "O PDF está fora da ordem da planilha. Clique em Gerar PDF "
+                "reordenado e escolha onde salvar a cópia."
             )
         self.dica_reordenar.configure(text=dica)
 
@@ -568,18 +655,6 @@ class Aplicativo(ctk.CTk):
         )
         if arquivo:
             self.var_planilha.set(arquivo)
-
-    def _escolher_pasta_destino(self) -> None:
-        inicial = self.var_destino.get().strip()
-        if not inicial:
-            inicial = (
-                str(self._pdf_atual.parent)
-                if self._pdf_atual is not None
-                else str(nucleo.PASTA_PADRAO)
-            )
-        pasta = self._dialogo_pasta("Pasta para salvar o PDF reordenado", inicial)
-        if pasta:
-            self.var_destino.set(pasta)
 
     @staticmethod
     def _separar_caminhos(texto: str) -> list[str]:
@@ -957,22 +1032,64 @@ class Aplicativo(ctk.CTk):
     def _renderizar_tabela(
         self,
         colunas: list[tuple[str, int, int]],
-        linhas: list[list[tuple[str, Cor | None]]],
+        linhas: list[Linha],
     ) -> None:
+        """Desenha a tabela: uma faixa por linha, com destaque e botao de copiar.
+
+        A faixa (e nao cada celula) recebe o fundo, para a linha inteira ficar
+        destacada quando a redacao esta em branco.
+        """
         self._limpar_tabela()
         for indice, (titulo, largura, peso) in enumerate(colunas):
             self.tabela.grid_columnconfigure(indice, minsize=largura, weight=peso)
+            if not titulo:
+                continue
             ctk.CTkLabel(
                 self.tabela, text=titulo, font=self.fonte_rotulo,
                 text_color=COR_SUAVE, anchor="w",
-            ).grid(row=0, column=indice, sticky="w", padx=8, pady=(2, 6))
+            ).grid(row=0, column=indice, sticky="w", padx=6, pady=(2, 6))
 
         for numero, linha in enumerate(linhas, start=1):
-            for indice, (texto, cor) in enumerate(linha):
+            faixa = ctk.CTkFrame(
+                self.tabela,
+                fg_color=COR_LINHA_ALERTA if linha.alerta else "transparent",
+                corner_radius=6,
+            )
+            faixa.grid(row=numero, column=0, columnspan=len(colunas), sticky="ew")
+            for indice, (_, largura, peso) in enumerate(colunas):
+                faixa.grid_columnconfigure(indice, minsize=largura, weight=peso)
+            for indice, (texto, cor) in enumerate(linha.celulas):
                 ctk.CTkLabel(
-                    self.tabela, text=texto, font=self.fonte_corpo, anchor="w",
+                    faixa, text=texto, font=self.fonte_corpo, anchor="w",
                     text_color=cor or ("gray15", "gray85"),
-                ).grid(row=numero, column=indice, sticky="w", padx=8, pady=1)
+                ).grid(row=0, column=indice, sticky="w", padx=6, pady=2)
+
+            copia = linha.copia
+            if copia:
+                ctk.CTkButton(
+                    faixa, text="Copiar", width=62, height=22,
+                    font=self.fonte_rotulo,
+                    fg_color=COR_BOTAO, hover_color=COR_BOTAO_ATIVO,
+                    text_color=("gray10", "gray90"),
+                    command=lambda valor=copia: self._copiar(valor),
+                ).grid(
+                    row=0, column=len(colunas) - 1, sticky="w", padx=6, pady=2
+                )
+
+    def _copiar(self, inscricao: str) -> None:
+        """Copia a inscricao para a area de transferencia, com um clique."""
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(inscricao)
+            self.update()
+        except Exception as erro:
+            messagebox.showerror(
+                "Não foi possível copiar",
+                f"Inscrição: {inscricao}\n\n{erro}",
+                parent=self,
+            )
+            return
+        self._definir_status(f"Inscrição copiada: {inscricao}")
 
     def _tabela_da_conferencia(self, conferencia: nucleo.Conferencia) -> None:
         self.titulo_tabela.configure(text="CONFERÊNCIA POSIÇÃO A POSIÇÃO")
@@ -981,57 +1098,75 @@ class Aplicativo(ctk.CTk):
             + len(conferencia.faltando)
             + len(conferencia.sobrando)
         )
-        self.resumo_tabela.configure(
-            text=(
-                f"{conferencia.planilha.name} · {len(conferencia.posicoes)} "
-                f"posição(ões) · {divergencias} divergência(s)"
-            )
+        resumo = (
+            f"{conferencia.planilha.name} · {len(conferencia.posicoes)} "
+            f"posição(ões) · {divergencias} divergência(s)"
         )
+        em_branco = len(conferencia.documento.em_branco)
+        if em_branco:
+            resumo += f" · {em_branco} destacada(s) por redação em branco"
+        self.resumo_tabela.configure(text=resumo)
 
-        linhas: list[list[tuple[str, Cor | None]]] = []
+        linhas: list[Linha] = []
         for posicao, esperada, lida in conferencia.posicoes:
             veredito = self._veredito(esperada, lida)
             redacao = conferencia.documento.redacao_de(esperada or lida or "")
             linhas.append(
-                [
-                    (str(posicao), None),
-                    (esperada or "-", None),
-                    (lida or "-", None),
-                    (self._texto_redacao(redacao), self._cor_redacao(redacao)),
-                    (veredito, self._cor_veredito(veredito)),
-                ]
+                Linha(
+                    [
+                        (str(posicao), None),
+                        (esperada or "-", None),
+                        (lida or "-", None),
+                        (self._texto_redacao(redacao), self._cor_redacao(redacao)),
+                        (veredito, self._cor_veredito(veredito)),
+                    ],
+                    copia=esperada or lida,
+                    alerta=redacao is not None and not redacao.com_redacao,
+                )
             )
         self._renderizar_tabela(
             [
-                ("#", 44, 0),
-                ("PLANILHA", 180, 1),
-                ("PDF", 180, 1),
-                ("REDAÇÃO", 130, 0),
-                ("ORDEM", 150, 0),
+                ("#", 36, 0),
+                ("PLANILHA", 150, 1),
+                ("PDF", 150, 1),
+                ("REDAÇÃO", 110, 0),
+                ("ORDEM", 130, 0),
+                ("COPIAR", 70, 0),
             ],
             linhas,
         )
 
     def _tabela_do_pdf(self, documento: nucleo.Documento) -> None:
         self.titulo_tabela.configure(text="FOLHAS NA ORDEM DO PDF")
-        self.resumo_tabela.configure(
-            text="Planilha não informada: as posições abaixo são as do próprio PDF."
+        resumo = (
+            "Planilha não informada: as posições abaixo são as do próprio PDF."
         )
+        if documento.em_branco:
+            resumo += (
+                f" {len(documento.em_branco)} folha(s) destacada(s) por redação "
+                "em branco."
+            )
+        self.resumo_tabela.configure(text=resumo)
         linhas = [
-            [
-                (str(indice), None),
-                (redacao.inscricao, None),
-                (str(redacao.pagina), None),
-                (self._texto_redacao(redacao), self._cor_redacao(redacao)),
-            ]
+            Linha(
+                [
+                    (str(indice), None),
+                    (redacao.inscricao, None),
+                    (str(redacao.pagina), None),
+                    (self._texto_redacao(redacao), self._cor_redacao(redacao)),
+                ],
+                copia=redacao.inscricao,
+                alerta=not redacao.com_redacao,
+            )
             for indice, redacao in enumerate(documento.redacoes, start=1)
         ]
         self._renderizar_tabela(
             [
-                ("#", 44, 0),
-                ("INSCRIÇÃO", 200, 1),
-                ("PÁGINA", 90, 0),
-                ("REDAÇÃO", 150, 0),
+                ("#", 36, 0),
+                ("INSCRIÇÃO", 170, 1),
+                ("PÁGINA", 80, 0),
+                ("REDAÇÃO", 120, 0),
+                ("COPIAR", 70, 0),
             ],
             linhas,
         )
@@ -1059,15 +1194,18 @@ class Aplicativo(ctk.CTk):
             )
             return
 
-        pasta = self._dialogo_pasta(
-            "Pasta para salvar o PDF reordenado",
-            self.var_destino.get().strip() or str(self._pdf_atual.parent),
+        # O destino e' escolhido agora, na hora de gerar (nao ha' campo fixo).
+        inicial = (
+            str(self._pasta_destino)
+            if self._pasta_destino is not None
+            else str(self._pdf_atual.parent)
         )
+        pasta = self._dialogo_pasta("Pasta para salvar o PDF reordenado", inicial)
         if not pasta:
             return
-        self.var_destino.set(pasta)
+        self._pasta_destino = Path(pasta)
 
-        destino = Path(pasta) / (
+        destino = self._pasta_destino / (
             f"{self._pdf_atual.stem}{nucleo.SUFIXO_REORDENADO}.pdf"
         )
         if destino.exists() and not messagebox.askyesno(
@@ -1162,7 +1300,7 @@ class Aplicativo(ctk.CTk):
             messagebox.showinfo(
                 "Nenhum resultado ainda",
                 "As planilhas de resultado são geradas junto com a análise.\n"
-                "Clique em Analisar PDFs para criá-las.",
+                "Clique em Analisar PDF para criá-las.",
                 parent=self,
             )
             return
@@ -1226,6 +1364,7 @@ class Aplicativo(ctk.CTk):
             parent=self,
         ):
             return
+        self._parar_animacao()
         self.destroy()
 
     @staticmethod
