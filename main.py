@@ -24,6 +24,15 @@ inscricoes e a ordem das folhas devem ser exatamente as da planilha. O
 relatorio final mostra as duas listas lado a lado, a situacao da redacao de
 cada candidato e o veredito de quantidade e ordem.
 
+O resultado de cada PDF tambem e' gravado em uma planilha .xlsx na pasta
+"resultado" (mesmo nome do PDF de entrada), com abas para o resumo, para a
+conferencia posicao a posicao e para as redacoes em branco.
+
+O binario do tesseract e' procurado no PATH e, no Windows, tambem nos caminhos
+usuarios da instalacao (ex.: "C:\\Program Files\\Tesseract-OCR\\tesseract.exe");
+a variavel de ambiente TESSERACT_CMD tem prioridade e aceita o caminho completo
+do executavel nas duas plataformas.
+
 Com a planilha em maos tambem e' possivel gravar uma copia do PDF com as paginas
 na ordem correta ("gerar_pdf_reordenado"): as paginas sao copiadas como estao,
 sem rasterizar nem recomprimir as imagens, apenas na ordem da planilha.
@@ -35,6 +44,7 @@ Uso:
     python main.py --saida-situacao situacao.csv
     python main.py --saida-conferencia conferencia.csv
     python main.py --planilha ensalados/planilha.xlsx
+    python main.py --resultado resultado
     python interface.py             # interface grafica (CustomTkinter)
 """
 
@@ -43,7 +53,9 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import os
 import re
+import shutil
 import sys
 import unicodedata
 import zipfile
@@ -52,6 +64,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
 from xml.etree import ElementTree
+from xml.sax.saxutils import escape as _escapar_xml
 
 import pymupdf
 import pytesseract
@@ -62,6 +75,32 @@ PASTA_PADRAO = Path(__file__).resolve().parent / "redacao"
 # Idioma do OCR: os dados procurados (CAN, 6 digitos e PUCGO) sao alfanumericos
 # e o modelo "eng" e o que vem por padrao na instalacao do tesseract.
 IDIOMA_OCR = "eng"
+
+# Localizacao do binario do tesseract. No Linux/macOS o instalador deixa o
+# executavel no PATH; no Windows isso nao acontece, entao a instalacao padrao e'
+# procurada nos caminhos conhecidos. A variavel de ambiente TESSERACT_CMD tem
+# prioridade e serve para instalacoes fora desses caminhos, nas duas plataformas.
+VARIAVEL_TESSERACT = "TESSERACT_CMD"
+CAMINHOS_TESSERACT = (
+    (("ProgramFiles",), ("Tesseract-OCR", "tesseract.exe")),
+    (("ProgramFiles(x86)",), ("Tesseract-OCR", "tesseract.exe")),
+    (("LOCALAPPDATA", "Programs"), ("Tesseract-OCR", "tesseract.exe")),
+    (("LOCALAPPDATA",), ("Tesseract-OCR", "tesseract.exe")),
+)
+CAMINHOS_TESSERACT_FIXOS = (
+    Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
+    Path(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"),
+    Path("/usr/bin/tesseract"),
+    Path("/usr/local/bin/tesseract"),
+    Path("/opt/homebrew/bin/tesseract"),
+)
+MENSAGEM_TESSERACT = (
+    "Tesseract nao encontrado. Instale o binario do tesseract (Windows: "
+    "https://github.com/UB-Mannheim/tesseract, com o modelo 'eng'; Linux: "
+    "sudo apt install tesseract-ocr) ou informe o caminho do executavel na "
+    f"variavel de ambiente {VARIAVEL_TESSERACT} (ex.: "
+    r"C:\Program Files\Tesseract-OCR\tesseract.exe)."
+)
 
 # A inscricao fica na parte superior da folha. Recortar apenas o cabecalho
 # acelera o OCR e evita o ruido do texto manuscrito do corpo da redacao.
@@ -163,6 +202,40 @@ ORDEM_SOBRANDO = "SOBRANDO NO PDF"
 # ja' distingue paginas diferentes e mantem a conferencia rapida.
 DPI_CONFERENCIA = 40
 SUFIXO_REORDENADO = " - reordenado"
+
+# Planilha de resultado: uma por PDF, gravada na pasta "resultado" com o mesmo
+# nome do arquivo de entrada. O .xlsx e' escrito com zipfile + XML da biblioteca
+# padrao, no mesmo espirito da leitura da planilha de inscritos (nenhuma
+# dependencia nova). As abas sao: resumo, conferencia posicao a posicao (ou as
+# folhas, quando nao ha planilha de inscritos) e redacoes em branco.
+PASTA_RESULTADO_PADRAO = Path(__file__).resolve().parent / "resultado"
+EXTENSAO_RESULTADO = ".xlsx"
+ABA_RESUMO = "Resumo"
+ABA_CONFERENCIA = "Conferência"
+ABA_FOLHAS = "Folhas"
+ABA_BRANCOS = "Redações em branco"
+LIMITE_NOME_ABA = 31
+
+# Caracteres que o Excel nao aceita no nome de uma aba.
+CARACTERES_INVALIDOS_ABA = re.compile(r"[\[\]:*?/\\'\"]")
+
+# Namespaces do pacote OOXML usado na escrita da planilha de resultado.
+# (Os nomes com chaves, usados na leitura, ficam junto do leitor de planilhas.)
+_URI_PLANILHA = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_URI_RELACOES = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+)
+_NS_PACOTE = "http://schemas.openxmlformats.org/package/2006/relationships"
+_NS_CONTEUDO = "http://schemas.openxmlformats.org/package/2006/content-types"
+_NS_TIPO_PLANILHA = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+)
+_NS_TIPO_ABA = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+)
+_NS_TIPO_ESTILOS = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"
+)
 
 
 class Leitura(NamedTuple):
@@ -602,6 +675,9 @@ def _extrair_da_pagina(pagina: pymupdf.Page, numero_pagina: int, nome_arquivo: s
 
 def extrair_leituras(caminho_pdf: str | Path) -> list[Leitura]:
     """Le todas as paginas do PDF e devolve as inscricoes na ordem de aparicao."""
+    # A configuracao fica aqui, e nao apenas em ``main``, para que a interface
+    # grafica e o uso como biblioteca tambem achem o tesseract do Windows.
+    configurar_tesseract()
     caminho = Path(caminho_pdf)
     leituras: list[Leitura] = []
     with pymupdf.open(caminho) as documento:
@@ -1244,15 +1320,56 @@ def gerar_pdf_reordenado(
     return reordenacao
 
 
+def _caminhos_tesseract() -> Iterator[Path]:
+    """Caminhos testados, em ordem de prioridade, para achar o tesseract.
+
+    Comeca pela variavel de ambiente (que tambem serve no Linux) e pelo PATH;
+    depois vem os diretorios em que o instalador do Windows coloca o executavel,
+    montados a partir das variaveis de ambiente da propria instalacao.
+    """
+    configurado = os.environ.get(VARIAVEL_TESSERACT, "").strip()
+    if configurado:
+        yield Path(configurado).expanduser()
+
+    encontrado = shutil.which("tesseract")
+    if encontrado:
+        yield Path(encontrado)
+
+    for variaveis, partes in CAMINHOS_TESSERACT:
+        bases = [os.environ.get(variavel, "") for variavel in variaveis]
+        if all(bases):
+            yield Path(*bases, *partes)
+
+    yield from CAMINHOS_TESSERACT_FIXOS
+
+
+def localizar_tesseract() -> Path | None:
+    """Caminho do executavel do tesseract, ou ``None`` quando nao ha instalacao."""
+    for caminho in _caminhos_tesseract():
+        if caminho.is_file():
+            return caminho
+    return None
+
+
+def configurar_tesseract() -> Path | None:
+    """Aponta o pytesseract para o executavel encontrado (Windows inclusive).
+
+    Sem essa configuracao o pytesseract chama apenas ``tesseract``, que no
+    Windows falha porque o instalador nao acrescenta a pasta ao PATH.
+    """
+    caminho = localizar_tesseract()
+    if caminho is not None:
+        pytesseract.pytesseract.tesseract_cmd = str(caminho)
+    return caminho
+
+
 def verificar_tesseract() -> bool:
     """Confere se o binario do tesseract esta' disponivel para o pytesseract."""
+    configurar_tesseract()
     try:
         pytesseract.get_tesseract_version()
-    except pytesseract.TesseractNotFoundError:
-        print(
-            "Tesseract nao encontrado. Instale o binario (ex.: sudo dnf install tesseract)",
-            file=sys.stderr,
-        )
+    except (pytesseract.TesseractNotFoundError, OSError):
+        print(MENSAGEM_TESSERACT, file=sys.stderr)
         return False
     return True
 
@@ -1414,6 +1531,308 @@ def _salvar_conferencias(destino: Path, conferencias: Iterable[Conferencia]) -> 
                 )
 
 
+# ------------------------------------------------ planilha de resultado (.xlsx)
+
+
+def _rotulo_coluna(indice: int) -> str:
+    """Rotulo da coluna do Excel (0 -> A, 25 -> Z, 26 -> AA)."""
+    rotulo = ""
+    indice += 1
+    while indice:
+        indice, resto = divmod(indice - 1, 26)
+        rotulo = chr(ord("A") + resto) + rotulo
+    return rotulo
+
+
+def _nome_aba(nome: str, usados: Iterable[str]) -> str:
+    """Nome de aba valido e unico: sem caracteres proibidos e ate 31 letras."""
+    usados = list(usados)
+    limpo = CARACTERES_INVALIDOS_ABA.sub("-", nome).strip()[:LIMITE_NOME_ABA]
+    limpo = limpo or ABA_RESUMO
+    final, numero = limpo, 2
+    while final in usados:
+        sufixo = f" ({numero})"
+        final = limpo[: LIMITE_NOME_ABA - len(sufixo)] + sufixo
+        numero += 1
+    return final
+
+
+def _atributo_xml(texto: str) -> str:
+    """Texto pronto para um atributo XML (aspas e ``&`` escapados)."""
+    return _escapar_xml(texto, {'"': "&quot;"})
+
+
+def _celula_xml(referencia: str, valor: object, negrito: bool = False) -> str:
+    """Celula da aba: texto embutido, numero ou booleano.
+
+    Celulas vazias nao sao escritas, exceto no cabecalho: ali a celula vazia
+    ainda precisa existir para herdar o negrito.
+    """
+    estilo = ' s="1"' if negrito else ""
+    if isinstance(valor, bool):
+        return f'<c r="{referencia}"{estilo} t="b"><v>{int(valor)}</v></c>'
+    if isinstance(valor, (int, float)):
+        return f'<c r="{referencia}"{estilo}><v>{valor}</v></c>'
+    texto = "" if valor is None else str(valor)
+    if not texto:
+        return f'<c r="{referencia}"{estilo}/>' if negrito else ""
+    escapado = _escapar_xml(texto)
+    espacos = ' xml:space="preserve"' if escapado != escapado.strip() else ""
+    return (
+        f'<c r="{referencia}"{estilo} t="inlineStr">'
+        f"<is><t{espacos}>{escapado}</t></is></c>"
+    )
+
+
+def _aba_xml(linhas: list[list[object]], larguras: list[int]) -> bytes:
+    """XML de uma aba: cabecalho em negrito, linha 1 fixa e colunas medidas."""
+    colunas = "".join(
+        f'<col min="{indice}" max="{indice}" width="{largura}" customWidth="1"/>'
+        for indice, largura in enumerate(larguras, start=1)
+    )
+    linhas_xml = [
+        f'<row r="{numero}">'
+        + "".join(
+            _celula_xml(
+                f"{_rotulo_coluna(coluna)}{numero}", valor, negrito=numero == 1
+            )
+            for coluna, valor in enumerate(linha)
+        )
+        + "</row>"
+        for numero, linha in enumerate(linhas, start=1)
+    ]
+
+    if len(linhas) > 1:
+        congelar = (
+            '<sheetViews><sheetView workbookViewId="0">'
+            '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
+            'state="frozen"/></sheetView></sheetViews>'
+        )
+    else:
+        congelar = '<sheetViews><sheetView workbookViewId="0"/></sheetViews>'
+
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<worksheet xmlns="{_URI_PLANILHA}">'
+        f'{congelar}<sheetFormatPr defaultRowHeight="15"/>'
+        f"<cols>{colunas}</cols>"
+        f"<sheetData>{''.join(linhas_xml)}</sheetData>"
+        "</worksheet>"
+    )
+    return xml.encode("utf-8")
+
+
+def _estilos_xml() -> bytes:
+    """Estilos minimos: fonte normal e negrito (cabecalho das abas)."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<styleSheet xmlns="{_URI_PLANILHA}">'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/>'
+        "<diagonal/></border></borders>"
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" '
+        'borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" '
+        'xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" '
+        'xfId="0" applyFont="1"/></cellXfs>'
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" '
+        'builtinId="0"/></cellStyles>'
+        "</styleSheet>"
+    ).encode("utf-8")
+
+
+def _workbook_xml(nomes: list[str]) -> bytes:
+    """Indice de abas do arquivo, com o nome e o id de cada parte."""
+    abas = "".join(
+        f'<sheet name="{_atributo_xml(nome)}" sheetId="{indice}" '
+        f'r:id="rId{indice}"/>'
+        for indice, nome in enumerate(nomes, start=1)
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<workbook xmlns="{_URI_PLANILHA}" xmlns:r="{_URI_RELACOES}">'
+        f"<sheets>{abas}</sheets></workbook>"
+    ).encode("utf-8")
+
+
+def _relacoes_workbook(nomes: list[str]) -> bytes:
+    """Relacionamentos do workbook: uma parte por aba e os estilos."""
+    abas = "".join(
+        f'<Relationship Id="rId{indice}" Type="{_URI_RELACOES}/worksheet" '
+        f'Target="worksheets/sheet{indice}.xml"/>'
+        for indice in range(1, len(nomes) + 1)
+    )
+    estilos = (
+        f'<Relationship Id="rId{len(nomes) + 1}" Type="{_URI_RELACOES}/styles" '
+        'Target="styles.xml"/>'
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Relationships xmlns="{_NS_PACOTE}">{abas}{estilos}</Relationships>'
+    ).encode("utf-8")
+
+
+def _relacoes_pacote() -> bytes:
+    """Relacionamento raiz do pacote: aponta o workbook."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Relationships xmlns="{_NS_PACOTE}">'
+        f'<Relationship Id="rId1" Type="{_URI_RELACOES}/officeDocument" '
+        'Target="xl/workbook.xml"/></Relationships>'
+    ).encode("utf-8")
+
+
+def _tipos_conteudo(nomes: list[str]) -> bytes:
+    """Tipos de conteudo do pacote (workbook, estilos e cada aba)."""
+    abas = "".join(
+        f'<Override PartName="/xl/worksheets/sheet{indice}.xml" '
+        f'ContentType="{_NS_TIPO_ABA}"/>'
+        for indice in range(1, len(nomes) + 1)
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Types xmlns="{_NS_CONTEUDO}">'
+        '<Default Extension="rels" ContentType="application/'
+        'vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        f'<Override PartName="/xl/workbook.xml" ContentType="{_NS_TIPO_PLANILHA}"/>'
+        f'<Override PartName="/xl/styles.xml" ContentType="{_NS_TIPO_ESTILOS}"/>'
+        f"{abas}</Types>"
+    ).encode("utf-8")
+
+
+def salvar_planilha(
+    destino: str | Path,
+    abas: Iterable[tuple[str, list[list[object]], list[int]]],
+) -> Path:
+    """Grava um .xlsx com as abas dadas e devolve o caminho do arquivo.
+
+    ``abas`` e' uma sequencia de ``(nome, linhas, larguras)``: cada linha e' uma
+    lista de valores (texto, numero ou booleano) e a primeira linha de cada aba
+    vira o cabecalho em negrito. O pacote OOXML e' escrito do zero com
+    ``zipfile`` e ``xml.sax.saxutils``, sem dependencias novas; um arquivo de
+    mesmo nome e' substituido.
+    """
+    caminho = Path(destino)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+
+    preparadas: list[tuple[str, list[list[object]], list[int]]] = []
+    nomes: list[str] = []
+    for nome, linhas, larguras in abas:
+        nome_unico = _nome_aba(nome, nomes)
+        nomes.append(nome_unico)
+        preparadas.append((nome_unico, list(linhas), list(larguras)))
+    if not preparadas:
+        preparadas = [(ABA_RESUMO, [], [24])]
+        nomes = [ABA_RESUMO]
+
+    with zipfile.ZipFile(caminho, "w", zipfile.ZIP_DEFLATED) as pacote:
+        pacote.writestr("[Content_Types].xml", _tipos_conteudo(nomes))
+        pacote.writestr("_rels/.rels", _relacoes_pacote())
+        pacote.writestr("xl/workbook.xml", _workbook_xml(nomes))
+        pacote.writestr("xl/_rels/workbook.xml.rels", _relacoes_workbook(nomes))
+        pacote.writestr("xl/styles.xml", _estilos_xml())
+        for indice, (_, linhas, larguras) in enumerate(preparadas, start=1):
+            pacote.writestr(
+                f"xl/worksheets/sheet{indice}.xml", _aba_xml(linhas, larguras)
+            )
+    return caminho
+
+
+def _abas_resultado(
+    pdf: Path,
+    documento: Documento,
+    conferencia: Conferencia | None,
+) -> list[tuple[str, list[list[object]], list[int]]]:
+    """Conteudo da planilha de resultado: resumo, conferencia/folhas e brancos."""
+    if conferencia is not None:
+        planilha: object = conferencia.planilha.name
+        total_planilha: object = len(conferencia.inscricoes)
+        quantidade = "OK" if conferencia.quantidade_ok else "DIVERGENTE"
+        ordem = "OK" if conferencia.ordem_ok else "DIVERGENTE"
+    else:
+        planilha = "nao informada"
+        total_planilha = "-"
+        quantidade = ordem = "nao conferido"
+
+    resumo: list[list[object]] = [
+        ["ITEM", "VALOR"],
+        ["ARQUIVO", pdf.name],
+        ["PLANILHA", planilha],
+        ["INSCRIÇÕES NO PDF", len(documento.inscricoes)],
+        ["INSCRIÇÕES NA PLANILHA", total_planilha],
+        ["QUANTIDADE", quantidade],
+        ["ORDEM", ordem],
+        [SITUACAO_COM_REDACAO, len(documento.com_redacao)],
+        [SITUACAO_EM_BRANCO, len(documento.em_branco)],
+    ]
+
+    if conferencia is not None:
+        detalhe: list[list[object]] = [
+            [
+                "#",
+                "INSCRIÇÃO NA PLANILHA",
+                "INSCRIÇÃO NO PDF",
+                "PÁGINA",
+                "REDAÇÃO",
+                "ORDEM",
+            ]
+        ]
+        for posicao, esperada, lida in conferencia.posicoes:
+            redacao = conferencia.documento.redacao_de(esperada or lida or "")
+            detalhe.append(
+                [
+                    posicao,
+                    esperada or "-",
+                    lida or "-",
+                    redacao.pagina if redacao is not None else "-",
+                    _rotulo_redacao(redacao),
+                    _rotulo_ordem(esperada, lida),
+                ]
+            )
+        nome_detalhe, larguras = ABA_CONFERENCIA, [6, 23, 23, 9, 15, 17]
+    else:
+        detalhe = [["#", "INSCRIÇÃO", "PÁGINA", "REDAÇÃO"]]
+        for indice, redacao in enumerate(documento.redacoes, start=1):
+            detalhe.append(
+                [indice, redacao.inscricao, redacao.pagina, _rotulo_redacao(redacao)]
+            )
+        nome_detalhe, larguras = ABA_FOLHAS, [6, 23, 9, 15]
+
+    brancos: list[list[object]] = [["#", "INSCRIÇÃO", "PÁGINA"]]
+    brancos.extend(
+        [indice, redacao.inscricao, redacao.pagina]
+        for indice, redacao in enumerate(documento.em_branco, start=1)
+    )
+
+    return [
+        (ABA_RESUMO, resumo, [30, 60]),
+        (nome_detalhe, detalhe, larguras),
+        (ABA_BRANCOS, brancos, [6, 23, 9]),
+    ]
+
+
+def salvar_resultado(
+    caminho_pdf: str | Path,
+    documento: Documento,
+    conferencia: Conferencia | None = None,
+    pasta: str | Path | None = None,
+) -> Path:
+    """Grava a planilha de resultado do PDF e devolve o caminho do arquivo.
+
+    O arquivo fica na pasta de resultados (``resultado`` por padrao) com o mesmo
+    nome do PDF de entrada; um resultado anterior de mesmo nome e' substituido.
+    """
+    pdf = Path(caminho_pdf)
+    destino = (
+        Path(pasta) if pasta is not None else PASTA_RESULTADO_PADRAO
+    ) / f"{pdf.stem}{EXTENSAO_RESULTADO}"
+    return salvar_planilha(destino, _abas_resultado(pdf, documento, conferencia))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -1453,6 +1872,14 @@ def main(argv: list[str] | None = None) -> int:
         "--saida-conferencia",
         type=Path,
         help="arquivo .csv onde salvar a conferencia de quantidade e ordem",
+    )
+    parser.add_argument(
+        "--resultado",
+        type=Path,
+        help=(
+            "pasta onde salvar a planilha de resultado em Excel, uma por PDF "
+            "(padrao: pasta 'resultado' ao lado deste script)"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -1541,6 +1968,28 @@ def main(argv: list[str] | None = None) -> int:
                 "aviso: conferencia nao gerada: nenhuma planilha foi lida.",
                 file=sys.stderr,
             )
+
+    por_pdf = {conferencia.pdf: conferencia for conferencia in conferencias}
+    pasta_resultado = args.resultado or PASTA_RESULTADO_PADRAO
+    geradas: list[Path] = []
+    for arquivo, documento in resultados:
+        try:
+            geradas.append(
+                salvar_resultado(
+                    arquivo, documento, por_pdf.get(arquivo), pasta_resultado
+                )
+            )
+        except (OSError, ValueError) as erro:
+            print(
+                f"aviso: nao foi possivel salvar a planilha de resultado de "
+                f"{arquivo.name}: {erro}",
+                file=sys.stderr,
+            )
+
+    if geradas:
+        print("\nPlanilha(s) de resultado:")
+        for destino in geradas:
+            print(f"  {destino}")
 
     return 0
 

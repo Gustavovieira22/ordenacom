@@ -42,7 +42,7 @@ copiadas como estão, sem alterar o conteúdo nem a qualidade das folhas.
 | Item | Versão usada nos testes | Observação |
 | --- | --- | --- |
 | Python | 3.15.2 | usa anotações modernas de tipo; precisa de 3.10 ou mais recente |
-| tesseract | 5.5.4 (binário, `/usr/bin/tesseract`) | precisa do modelo de idioma `eng` |
+| tesseract | 5.5.4 (binário) | precisa do modelo de idioma `eng`; no Linux costuma ficar em `/usr/bin/tesseract`, no Windows em `C:\Program Files\Tesseract-OCR\tesseract.exe` |
 | pymupdf | 1.28.2 | renderiza as páginas e abre os PDFs |
 | pillow | 13.0.0 | processamento das imagens |
 | pytesseract | 0.3.13 | chamada do tesseract |
@@ -75,6 +75,33 @@ python3 -m venv .venv
 O `main.py` usa as bibliotecas do `.venv`; chamar `python3 main.py` com o Python
 do sistema (sem as dependências) falha no `import pymupdf`. Use sempre
 `.venv/bin/python main.py` ou ative o ambiente com `source .venv/bin/activate`.
+No Windows o mesmo caminho é `.venv\Scripts\python.exe main.py` (ou
+`.venv\Scripts\activate`).
+
+### Windows
+
+O instalador do tesseract ([UB-Mannheim](https://github.com/UB-Mannheim/tesseract))
+**não** acrescenta a pasta ao `PATH`, então o `pytesseract` não acha o binário
+sozinho. O programa procura o executável nesta ordem:
+
+1. a variável de ambiente `TESSERACT_CMD` (funciona em qualquer sistema);
+2. o `PATH` (`shutil.which`);
+3. `%ProgramFiles%\Tesseract-OCR\tesseract.exe` e
+   `%ProgramFiles(x86)%\Tesseract-OCR\tesseract.exe` (montados a partir das
+   variáveis de ambiente da própria instalação);
+4. caminhos fixos: `C:\Program Files\Tesseract-OCR\tesseract.exe`,
+   `C:\Program Files (x86)\...`, `/usr/bin/tesseract`, `/usr/local/bin/tesseract`
+   e `/opt/homebrew/bin/tesseract`.
+
+Se o tesseract ficar em outro lugar, basta apontar a variável:
+
+```powershell
+$env:TESSERACT_CMD = "D:\OCR\tesseract.exe"
+.venv\Scripts\python.exe main.py
+```
+
+Sem o binário, o CLI encerra com código `1` e a janela gráfica mostra um aviso
+antes de começar a leitura.
 
 ## Como executar
 
@@ -97,6 +124,9 @@ do sistema (sem as dependências) falha no `import pymupdf`. Use sempre
 # usa outra planilha (por padrão, a da pasta "ensalados")
 .venv/bin/python main.py --planilha /caminho/planilha.xlsx
 
+# grava as planilhas de resultado (Excel, uma por PDF) em outra pasta
+.venv/bin/python main.py --resultado /caminho/dos/resultados
+
 # janela gráfica: conferência na tela e geração do PDF reordenado
 .venv/bin/python interface.py
 ```
@@ -110,8 +140,11 @@ Opções disponíveis (`main.py --help`):
 | `--saida ARQUIVO` | grava a lista de inscrições, na ordem de aparição, um código por linha |
 | `--saida-situacao ARQUIVO` | grava um CSV com `arquivo,inscricao,pagina,situacao` (uma linha por candidato) |
 | `--saida-conferencia ARQUIVO` | grava um CSV com a conferência, posição por posição (planilha, PDF, ordem, redação) |
+| `--resultado PASTA` | pasta das planilhas de resultado em Excel, uma por PDF; padrão: `resultado/` ao lado do script |
 
 Os arquivos de saída têm as pastas intermediárias criadas automaticamente.
+As planilhas de resultado são gravadas sempre, mesmo sem `--resultado` (veja
+[Planilhas de resultado](#planilhas-de-resultado-excel)).
 
 ### Interface gráfica
 
@@ -119,15 +152,30 @@ Os arquivos de saída têm as pastas intermediárias criadas automaticamente.
 .venv/bin/python interface.py
 ```
 
-A janela abre já preenchida com a pasta `redacao/` (PDFs) e com a planilha de
-`ensalados/`; os botões **Pasta**, **PDF** e **Arquivo** trocam cada entrada sem
-precisar digitar o caminho (um PDF só também é aceito no campo dos PDFs).
+A janela abre com o campo dos PDFs vazio e com a planilha de `ensalados/` já
+preenchida quando há só uma. A análise usa **apenas os arquivos escolhidos**: a
+pasta de entrada não é varrida, e só os PDFs listados geram resultado.
 
+- **PDF** abre o seletor e aceita **um ou mais PDFs** de uma vez (Ctrl+clique ou
+  Shift+clique); os arquivos escolhidos aparecem no campo separados por `;` — só
+  eles são lidos. Também dá para digitar ou colar os caminhos, um por linha ou
+  separados por `;`. Uma pasta no campo é recusada com aviso: quem não estiver
+  listado fica fora da análise (para processar uma pasta inteira, use o CLI).
+- **Arquivo** escolhe a planilha de inscritos `.xlsx`/`.xlsm`; com o campo vazio
+  a análise roda sem conferência de quantidade e ordem.
 - **Analisar PDFs** roda a mesma conferência do CLI em segundo plano — a janela
   continua respondendo, com barra de progresso e o andamento no rodapé. O
   resultado aparece em quatro cartões (planilha, PDF, quantidade e ordem), na
   tabela posição a posição e nas abas *Redações em branco* e *Avisos*; as
   posições fora de ordem e as folhas em branco ficam destacadas.
+- A análise grava, para **cada PDF analisado**, uma planilha de resultado em Excel
+  na pasta `resultado/` (o mesmo arquivo gerado pelo CLI, descrito em
+  [Planilhas de resultado](#planilhas-de-resultado-excel)); o rodapé mostra
+  quantas foram geradas e **Abrir resultados** abre a pasta no gerenciador de
+  arquivos. Os PDFs que não foram escolhidos não são lidos nem geram arquivo.
+- Na janela a planilha escolhida vale para os PDFs escolhidos (não há
+  emparelhamento por nome, como no CLI); com mais de uma planilha no campo, vale a
+  regra da seção [Como os arquivos são emparelhados](#como-os-arquivos-são-emparelhados).
 - Com mais de um PDF na entrada, o seletor **PDF a reordenar** troca o arquivo
   exibido no resultado e na tabela.
 - **Gerar PDF reordenado** grava uma cópia do PDF com as páginas na ordem da
@@ -225,6 +273,29 @@ COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf,SALA 101 - SOCIAL.xlsx,1,CAN-4590
 COLEGIO TANCREDO NEVES - SALA 101 - SOCIAL.pdf,SALA 101 - SOCIAL.xlsx,4,CAN-459129-PUCGO,CAN-459129-PUCGO,OK,EM BRANCO
 ```
 
+### Planilhas de resultado (Excel)
+
+Além dos arquivos acima, **cada PDF lido** gera um `.xlsx` na pasta `resultado/`
+(ou na pasta indicada com `--resultado`), com o mesmo nome do PDF de entrada; um
+resultado anterior de mesmo nome é substituído. O arquivo tem três abas:
+
+| Aba | Conteúdo |
+| --- | --- |
+| `Resumo` | arquivo, planilha usada, inscrições no PDF e na planilha, veredito de **quantidade** e **ordem** e os totais de `COM REDACAO` / `EM BRANCO` |
+| `Conferência` | uma linha por posição: nº, inscrição na planilha, inscrição no PDF, página, situação da redação e veredito da ordem (`OK`, `FORA DE ORDEM`, `FALTANDO NO PDF`, `SOBRANDO NO PDF`) |
+| `Redações em branco` | nº, inscrição e página de cada folha em branco |
+
+Sem planilha de inscritos a segunda aba passa a se chamar `Folhas` e lista as
+páginas do PDF na ordem do arquivo; no `Resumo`, quantidade e ordem aparecem
+como `nao conferido`.
+
+O arquivo é escrito com `zipfile` + `xml.sax.saxutils` da biblioteca padrão (o
+mesmo caminho usado para *ler* a planilha), sem `openpyxl` nem `pandas`: o
+cabeçalho fica em negrito, a primeira linha é congelada e as colunas já saem com
+largura definida. Os nomes das abas seguem as regras do Excel (até 31
+caracteres, sem os caracteres `[ ] : * ? / \`) e nomes repetidos são
+desempatados com ` (2)`, ` (3)`…
+
 ## Conferência com a planilha
 
 A pasta `ensalados/` guarda a planilha de inscritos da turma: é ela que define a
@@ -251,6 +322,10 @@ caso o par é direto. Se houver mais de um arquivo em qualquer lado, o nome da
 planilha precisa estar contido no nome do PDF (por exemplo `SALA 101 -
 SOCIAL.xlsx` com `COLEGIO ... - SALA 101 - SOCIAL.pdf`); PDF sem planilha
 correspondente é processado normalmente, mas sem conferência de ordem.
+
+Na janela (`interface.py`) a regra é mais direta: **a planilha escolhida vale
+para os PDFs escolhidos**, sem comparar nomes. O emparelhamento por nome só entra
+em ação quando o campo das planilhas lista mais de uma.
 
 ### Como ler o relatório
 
@@ -488,6 +563,11 @@ reordenacao = main.gerar_pdf_reordenado(
     pdf, "saida/folhas na ordem.pdf", ordem, documento.leituras
 )
 print(reordenacao.movidas, reordenacao.ja_estava_em_ordem)
+
+# planilha de resultado em Excel (aba Resumo, conferência e redações em branco);
+# sem o terceiro argumento a conferência é omitida e a aba vira "Folhas"
+destino = main.salvar_resultado(pdf, documento, conferencia)
+print(destino)  # resultado/<nome do PDF>.xlsx
 ```
 
 As funções que emitem avisos (`extrair_inscricoes`, `analisar_folhas`,
@@ -552,14 +632,16 @@ ordenacom/
 ├── interface.py       # interface gráfica (CustomTkinter) sobre o main.py
 ├── requirements.txt   # pymupdf, pillow, pytesseract, customtkinter (e packaging)
 ├── README.md
-├── .gitignore         # ignora .venv/, os PDFs/planilhas das turmas e artefatos do Python
+├── .gitignore         # ignora .venv/, os PDFs/planilhas das turmas, resultado/ e artefatos do Python
 ├── .venv/             # ambiente virtual (não versionado)
 ├── redacao/           # PDFs de entrada (padrão; conteúdo não versionado)
-└── ensalados/         # planilhas de inscritos, entrada da conferência (não versionado)
+├── ensalados/         # planilhas de inscritos, entrada da conferência (não versionado)
+└── resultado/         # planilhas de resultado em Excel, criadas a cada execução
 ```
 
 Os PDFs e as planilhas das turmas ficam fora do controle de versão (`.gitignore`
-cobre `redacao/*` e `ensalados/*`), então dados pessoais dos candidatos não
-entram no repositório. Qualquer pasta pode ser usada como entrada passando o
-caminho como argumento posicional; a pasta das planilhas é `ensalados/` por
-padrão e pode ser trocada com `--planilha`.
+cobre `redacao/*`, `ensalados/*` e `resultado/*`), então dados pessoais dos
+candidatos não entram no repositório. Qualquer pasta pode ser usada como entrada
+passando o caminho como argumento posicional; a pasta das planilhas é
+`ensalados/` por padrão e pode ser trocada com `--planilha`; a pasta dos
+resultados é `resultado/` por padrão e pode ser trocada com `--resultado`.

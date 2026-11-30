@@ -2,12 +2,16 @@
 
 A tela reaproveita o leitor do ``main.py`` e cobre o fluxo inteiro:
 
-* os PDFs vem, por padrao, da pasta ``redacao`` e a planilha da pasta
-  ``ensalados``; cada campo aceita outro arquivo ou pasta escolhido pelo
-  usuario;
+* a analise usa **apenas os arquivos escolhidos**: os PDFs listados no campo
+  (um ou mais, separados por ``;``) e a planilha ``.xlsx``/``.xlsm`` apontada. A
+  pasta de entrada nao e' varrida: PDF que nao estiver no campo fica de fora, e
+  so' os PDFs analisados geram planilha de resultado;
 * a leitura roda em segundo plano (o OCR leva alguns segundos por folha) e o
   resultado aparece em cartoes de resumo, na lista de redacoes em branco e na
   tabela posicao a posicao (planilha x PDF);
+* a cada analise, cada PDF ganha uma planilha de resultado em Excel na pasta
+  ``resultado`` (abas *Resumo*, *Conferência*/*Folhas* e *Redações em branco*),
+  a mesma que o ``main.py`` grava na linha de comando;
 * quando as folhas estao fora de ordem, o usuario escolhe a pasta de destino e
   gera uma copia do PDF com as paginas na ordem da planilha. So' a ordem muda:
   as paginas sao copiadas como estao, sem perda de qualidade e sem alterar os
@@ -42,6 +46,11 @@ GEOMETRIA = "1220x800"
 TAMANHO_MINIMO = (1060, 700)
 LARGURA_ENTRADA = 430
 INTERVALO_FILA_MS = 80
+
+# Separador dos caminhos listados no campo dos PDFs (o mesmo do PATH no Windows;
+# aceito tambem no Linux, onde ";" praticamente nao aparece em nome de arquivo).
+SEPARADOR_CAMINHOS = ";"
+EXTENSAO_PDF = ".pdf"
 
 # Cores no formato (claro, escuro) do CustomTkinter.
 Cor = tuple[str, str]
@@ -89,6 +98,8 @@ class Aplicativo(ctk.CTk):
         self._avisos = ""
         self._pdf_atual: Path | None = None
         self._arquivo_gerado: Path | None = None
+        self._resultados: list[Path] = []
+        self._pasta_pdfs = nucleo.PASTA_PADRAO
 
         self._configurar_fontes()
         self._montar()
@@ -166,37 +177,39 @@ class Aplicativo(ctk.CTk):
             text_color=COR_SUAVE, anchor="w",
         ).grid(row=0, column=0, columnspan=3, sticky="w", padx=16, pady=(14, 8))
 
-        self.var_pdfs = ctk.StringVar(value=str(nucleo.PASTA_PADRAO))
+        # Os campos listam exatamente os arquivos escolhidos: um ou mais PDFs
+        # (separados por ";") e a planilha. Nada e' varrido em tempo de analise.
+        self.var_pdfs = ctk.StringVar(value="")
         self.var_planilha = ctk.StringVar(value=self._planilha_padrao())
 
         ctk.CTkLabel(
-            card, text="PDFs das redações (pasta ou arquivo)",
+            card, text="PDFs das redações (arquivos escolhidos; use ; entre eles)",
             font=self.fonte_pequena, anchor="w",
         ).grid(row=1, column=0, columnspan=3, sticky="w", padx=16)
 
         ctk.CTkEntry(
             card, textvariable=self.var_pdfs, font=self.fonte_pequena,
-        ).grid(row=2, column=0, sticky="ew", padx=(16, 6), pady=(4, 10))
+            placeholder_text="Nenhum PDF escolhido — clique em PDF",
+        ).grid(
+            row=2, column=0, columnspan=2, sticky="ew", padx=(16, 6), pady=(4, 10)
+        )
         self._botao_secundario(
-            card, "Pasta", 62, self._escolher_pasta_pdfs,
-        ).grid(row=2, column=1, padx=(0, 6), pady=(4, 10))
-        self._botao_secundario(
-            card, "PDF", 62, self._escolher_arquivo_pdf,
+            card, "PDF", 62, self._escolher_pdfs,
         ).grid(row=2, column=2, padx=(0, 16), pady=(4, 10))
 
         ctk.CTkLabel(
-            card, text="Planilha de inscritos (.xlsx / .xlsm)",
+            card, text="Planilha de inscritos (.xlsx / .xlsm) — opcional",
             font=self.fonte_pequena, anchor="w",
         ).grid(row=3, column=0, columnspan=3, sticky="w", padx=16)
 
         ctk.CTkEntry(
             card, textvariable=self.var_planilha, font=self.fonte_pequena,
-        ).grid(row=4, column=0, sticky="ew", padx=(16, 6), pady=(4, 10))
+            placeholder_text="Sem planilha: a ordem não é conferida",
+        ).grid(
+            row=4, column=0, columnspan=2, sticky="ew", padx=(16, 6), pady=(4, 10)
+        )
         self._botao_secundario(
             card, "Arquivo", 62, self._escolher_arquivo_planilha,
-        ).grid(row=4, column=1, padx=(0, 6), pady=(4, 10))
-        self._botao_secundario(
-            card, "Pasta", 62, self._escolher_pasta_planilha,
         ).grid(row=4, column=2, padx=(0, 16), pady=(4, 10))
 
         self.botao_analisar = ctk.CTkButton(
@@ -204,8 +217,13 @@ class Aplicativo(ctk.CTk):
             command=self._analisar,
         )
         self.botao_analisar.grid(
-            row=5, column=0, columnspan=3, sticky="ew", padx=16, pady=(2, 16)
+            row=5, column=0, columnspan=2, sticky="ew", padx=(16, 6), pady=(2, 16)
         )
+
+        self.botao_resultados = self._botao_secundario(
+            card, "Abrir resultados", 108, self._abrir_resultados,
+        )
+        self.botao_resultados.grid(row=5, column=2, padx=(0, 16), pady=(2, 16))
 
     def _montar_card_reordenar(self, painel: ctk.CTkFrame) -> None:
         card = ctk.CTkFrame(
@@ -307,7 +325,7 @@ class Aplicativo(ctk.CTk):
 
         self.status = ctk.CTkLabel(
             rodape,
-            text="Aponte os arquivos (ou use os caminhos padrão) e clique em Analisar.",
+            text="Escolha os PDFs (e a planilha) e clique em Analisar PDFs.",
             font=self.fonte_pequena, text_color=COR_SUAVE,
             anchor="w", justify="left", wraplength=LARGURA_ENTRADA - 40,
         )
@@ -457,12 +475,24 @@ class Aplicativo(ctk.CTk):
 
     @staticmethod
     def _planilha_padrao() -> str:
-        """Planilha da pasta "ensalados" (o arquivo, quando houver so' um)."""
-        with contextlib.redirect_stderr(io.StringIO()):
-            planilhas = nucleo.localizar_planilhas()
-        if len(planilhas) == 1:
-            return str(planilhas[0])
-        return str(nucleo.PASTA_PLANILHA_PADRAO)
+        """Planilha da pasta "ensalados", quando ha' exatamente uma (senao, vazio).
+
+        O campo recebe o arquivo, nunca a pasta: assim a analise usa uma
+        planilha definida, mesmo que outra apareca na pasta depois.
+        """
+        pasta = nucleo.PASTA_PLANILHA_PADRAO
+        if not pasta.is_dir():
+            return ""
+        planilhas = sorted(
+            (
+                arquivo
+                for extensao in nucleo.EXTENSOES_PLANILHA
+                for arquivo in pasta.glob(f"*{extensao}")
+                if arquivo.is_file()
+            ),
+            key=lambda arquivo: arquivo.name.lower(),
+        )
+        return str(planilhas[0]) if len(planilhas) == 1 else ""
 
     @classmethod
     def _pasta_inicial(cls, texto: str) -> str | None:
@@ -493,21 +523,29 @@ class Aplicativo(ctk.CTk):
             opcoes["initialdir"] = inicial
         return filedialog.askopenfilename(**opcoes)  # type: ignore[arg-type]
 
-    def _escolher_pasta_pdfs(self) -> None:
-        pasta = self._dialogo_pasta(
-            "Pasta com os PDFs das redações", self.var_pdfs.get()
-        )
-        if pasta:
-            self.var_pdfs.set(pasta)
+    def _dialogo_arquivos(
+        self, titulo: str, pasta_inicial: str, tipos: list[tuple[str, str]]
+    ) -> tuple[str, ...]:
+        opcoes: dict[str, object] = {
+            "parent": self,
+            "title": titulo,
+            "filetypes": tipos,
+        }
+        if Path(pasta_inicial).is_dir():
+            opcoes["initialdir"] = pasta_inicial
+        return tuple(filedialog.askopenfilenames(**opcoes))  # type: ignore[arg-type]
 
-    def _escolher_arquivo_pdf(self) -> None:
-        arquivo = self._dialogo_arquivo(
-            "Escolher o PDF das redações",
-            self.var_pdfs.get(),
-            [("Arquivo PDF", "*.pdf"), ("Todos os arquivos", "*.*")],
+    def _escolher_pdfs(self) -> None:
+        """Escolhe um ou mais PDFs; o campo passa a listar apenas esses arquivos."""
+        arquivos = self._dialogo_arquivos(
+            "Escolher os PDFs das redações",
+            str(self._pasta_pdfs),
+            [("Arquivos PDF", "*.pdf"), ("Todos os arquivos", "*.*")],
         )
-        if arquivo:
-            self.var_pdfs.set(arquivo)
+        if not arquivos:
+            return
+        self.var_pdfs.set(f"{SEPARADOR_CAMINHOS} ".join(arquivos))
+        self._pasta_pdfs = Path(arquivos[0]).parent
 
     def _escolher_arquivo_planilha(self) -> None:
         arquivo = self._dialogo_arquivo(
@@ -517,13 +555,6 @@ class Aplicativo(ctk.CTk):
         )
         if arquivo:
             self.var_planilha.set(arquivo)
-
-    def _escolher_pasta_planilha(self) -> None:
-        pasta = self._dialogo_pasta(
-            "Pasta com a planilha de inscritos", self.var_planilha.get()
-        )
-        if pasta:
-            self.var_planilha.set(pasta)
 
     def _escolher_pasta_destino(self) -> None:
         inicial = self.var_destino.get().strip()
@@ -537,43 +568,83 @@ class Aplicativo(ctk.CTk):
         if pasta:
             self.var_destino.set(pasta)
 
+    @staticmethod
+    def _separar_caminhos(texto: str) -> list[str]:
+        """Caminhos de um campo: separados por ';' ou por linha (aspas ignoradas)."""
+        itens: list[str] = []
+        for parte in texto.replace(SEPARADOR_CAMINHOS, "\n").splitlines():
+            item = parte.strip().strip('"').strip()
+            if item:
+                itens.append(item)
+        return itens
+
+    def _pdfs_da_entrada(self, texto: str) -> list[Path]:
+        """PDFs escolhidos: apenas os arquivos listados no campo, na ordem dele.
+
+        Diferente de ``localizar_pdfs`` (que varre a pasta, usada pelo CLI), aqui
+        uma pasta e' recusada: quem nao foi escolhido fica fora da analise.
+        """
+        itens = self._separar_caminhos(texto)
+        if not itens:
+            raise ErroDeEntrada(
+                "Nenhum PDF escolhido.\n\n"
+                "Use o botão PDF para selecionar os arquivos das redações "
+                "(Ctrl+clique ou Shift+clique escolhem vários de uma vez)."
+            )
+
+        pdfs: list[Path] = []
+        for item in itens:
+            caminho = self._caminho(item)
+            if caminho.is_dir():
+                raise ErroDeEntrada(
+                    f"Este caminho é uma pasta:\n{caminho}\n\n"
+                    "A análise usa apenas os PDFs escolhidos no campo. Selecione "
+                    "os arquivos com o botão PDF."
+                )
+            if not caminho.is_file():
+                raise ErroDeEntrada(f"PDF não encontrado:\n{caminho}")
+            if caminho.suffix.lower() != EXTENSAO_PDF:
+                raise ErroDeEntrada(f"O arquivo não é um PDF:\n{caminho}")
+            if caminho not in pdfs:
+                pdfs.append(caminho)
+        return pdfs
+
     def _planilhas_da_entrada(self, texto: str) -> list[Path]:
-        """Planilhas indicadas no campo: o arquivo ou a da pasta escolhida."""
+        """Planilhas escolhidas no campo (vazio: analise sem conferencia)."""
         texto = texto.strip()
         if not texto:
             return []
 
-        caminho = self._caminho(texto)
-        if caminho.is_dir():
-            planilhas = sorted(
-                (
-                    arquivo
-                    for extensao in nucleo.EXTENSOES_PLANILHA
-                    for arquivo in caminho.glob(f"*{extensao}")
-                    if arquivo.is_file()
-                ),
-                key=lambda arquivo: arquivo.name.lower(),
-            )
-            if not planilhas:
+        planilhas: list[Path] = []
+        for item in self._separar_caminhos(texto):
+            caminho = self._caminho(item)
+            if caminho.is_dir():
                 raise ErroDeEntrada(
-                    f"Nenhuma planilha .xlsx/.xlsm encontrada em:\n{caminho}"
+                    f"Este caminho é uma pasta:\n{caminho}\n\n"
+                    "Escolha o arquivo da planilha (.xlsx ou .xlsm) com o botão "
+                    "Arquivo."
                 )
-            if len(planilhas) > 1:
-                nomes = "\n".join(f"- {arquivo.name}" for arquivo in planilhas[:10])
+            if not caminho.is_file():
+                raise ErroDeEntrada(f"Planilha não encontrada:\n{caminho}")
+            if caminho.suffix.lower() not in nucleo.EXTENSOES_PLANILHA:
                 raise ErroDeEntrada(
-                    f"Há {len(planilhas)} planilhas em:\n{caminho}\n\n{nomes}\n\n"
-                    "Escolha o arquivo da planilha."
+                    f"Formato de planilha não aceito (use .xlsx ou .xlsm):\n{caminho}"
                 )
-            return planilhas
-
-        if not caminho.is_file():
-            raise ErroDeEntrada(f"Planilha não encontrada:\n{caminho}")
-        return [caminho]
+            if caminho not in planilhas:
+                planilhas.append(caminho)
+        return planilhas
 
     # ---------------------------------------------------------------- a analise
 
     def _analisar(self) -> None:
         if self._ocupado:
+            return
+        # Sem o binario do tesseract o OCR falha em todas as folhas; avisar antes
+        # de comecar evita uma espera inutil e mostra como resolver.
+        if not nucleo.verificar_tesseract():
+            messagebox.showerror(
+                "tesseract não encontrado", nucleo.MENSAGEM_TESSERACT, parent=self
+            )
             return
         # As variaveis do Tk so' podem ser lidas na thread principal: os
         # caminhos sao copiados aqui e passados para a thread de trabalho.
@@ -593,12 +664,7 @@ class Aplicativo(ctk.CTk):
     def _tarefa_analise(
         self, texto_pdfs: str, texto_planilha: str
     ) -> dict[str, object]:
-        pdfs = nucleo.localizar_pdfs(self._caminho(texto_pdfs))
-        if not pdfs:
-            raise ErroDeEntrada(
-                "Nenhum PDF encontrado no caminho informado.\n"
-                "Escolha a pasta das redações (ou um arquivo PDF)."
-            )
+        pdfs = self._pdfs_da_entrada(texto_pdfs)
         planilhas = self._planilhas_da_entrada(texto_planilha)
 
         resultados: list[tuple[Path, nucleo.Documento]] = []
@@ -612,7 +678,16 @@ class Aplicativo(ctk.CTk):
                     resultados.append((pdf, nucleo.analisar_documento(pdf)))
                 except Exception as erro:
                     problemas.append(f"erro: não foi possível ler {pdf.name}: {erro}")
-            conferencias = nucleo.conferir_lote(resultados, planilhas, len(pdfs))
+            if len(planilhas) == 1:
+                # Na janela a planilha escolhida vale para os PDFs escolhidos: nao
+                # ha' emparelhamento por nome (regra do CLI, feita para lotes com
+                # varias planilhas na mesma pasta).
+                conferencias = self._conferir_com_planilha(resultados, planilhas[0])
+            else:
+                conferencias = nucleo.conferir_lote(resultados, planilhas, len(pdfs))
+            planilhas_geradas = self._salvar_resultados(
+                resultados, conferencias, problemas
+            )
 
         if not planilhas:
             problemas.append(
@@ -628,12 +703,53 @@ class Aplicativo(ctk.CTk):
             "conferencias": {
                 conferencia.pdf: conferencia for conferencia in conferencias
             },
+            "resultados": planilhas_geradas,
             "avisos": avisos,
         }
+
+    @staticmethod
+    def _conferir_com_planilha(
+        resultados: list[tuple[Path, nucleo.Documento]], planilha: Path
+    ) -> list[nucleo.Conferencia]:
+        """Confere cada PDF lido contra a planilha escolhida na janela."""
+        inscricoes = nucleo.ler_inscricoes_planilha(planilha)
+        if not inscricoes:
+            return []
+        return [
+            nucleo.Conferencia(planilha, pdf, inscricoes, documento)
+            for pdf, documento in resultados
+        ]
+
+    @staticmethod
+    def _salvar_resultados(
+        resultados: list[tuple[Path, nucleo.Documento]],
+        conferencias: list[nucleo.Conferencia],
+        problemas: list[str],
+    ) -> list[Path]:
+        """Grava a planilha de resultado de cada PDF (aba Resumo, etc.)."""
+        por_pdf = {conferencia.pdf: conferencia for conferencia in conferencias}
+        geradas: list[Path] = []
+        for pdf, documento in resultados:
+            try:
+                geradas.append(
+                    nucleo.salvar_resultado(
+                        pdf,
+                        documento,
+                        por_pdf.get(pdf),
+                        nucleo.PASTA_RESULTADO_PADRAO,
+                    )
+                )
+            except (OSError, ValueError) as erro:
+                problemas.append(
+                    f"aviso: não foi possível salvar a planilha de resultado de "
+                    f"{pdf.name}: {erro}"
+                )
+        return geradas
 
     def _ao_concluir_analise(self, dados: dict[str, object]) -> None:
         self._documentos = dict(dados["documentos"])
         self._conferencias = dict(dados["conferencias"])
+        self._resultados = list(dados["resultados"])
         self._avisos = str(dados["avisos"])
         self._pdfs = list(self._documentos)
 
@@ -661,6 +777,11 @@ class Aplicativo(ctk.CTk):
         else:
             partes.append("quantidade e ordem conferem com a planilha")
         partes.append(f"{em_branco} redação(ões) em branco")
+        if self._resultados:
+            partes.append(
+                f"{len(self._resultados)} planilha(s) de resultado em "
+                f"{nucleo.PASTA_RESULTADO_PADRAO}"
+            )
         self._definir_status("; ".join(partes) + ".")
 
     def _ao_falhar_analise(self, erro: Exception) -> None:
@@ -1015,8 +1136,24 @@ class Aplicativo(ctk.CTk):
     def _abrir_pasta(self) -> None:
         if self._arquivo_gerado is None:
             return
-        pasta = self._arquivo_gerado.parent
+        self._abrir_caminho(self._arquivo_gerado.parent)
+
+    def _abrir_resultados(self) -> None:
+        """Abre a pasta das planilhas de resultado, gerando-a se faltar."""
+        pasta = nucleo.PASTA_RESULTADO_PADRAO
+        if not self._resultados and not pasta.is_dir():
+            messagebox.showinfo(
+                "Nenhum resultado ainda",
+                "As planilhas de resultado são geradas junto com a análise.\n"
+                "Clique em Analisar PDFs para criá-las.",
+                parent=self,
+            )
+            return
+        self._abrir_caminho(pasta)
+
+    def _abrir_caminho(self, pasta: Path) -> None:
         try:
+            pasta.mkdir(parents=True, exist_ok=True)
             if sys.platform.startswith("win"):
                 os.startfile(pasta)  # type: ignore[attr-defined]
             elif sys.platform == "darwin":

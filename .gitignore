@@ -4,6 +4,7 @@
 # Arquivos das turmas
 redacao/*
 ensalados/*
+resultado/*
 
 # Manter as pastas no Git
 !redacao/.gitkeep
